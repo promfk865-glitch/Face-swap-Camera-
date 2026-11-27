@@ -72,7 +72,8 @@ class OneEuroFilter(
 class LandmarkOneEuroSmoother {
     private var filtersX: Array<OneEuroFilter> = emptyArray()
     private var filtersY: Array<OneEuroFilter> = emptyArray()
-    private val jawFilter = OneEuroFilter(30.0, 2.0, 0.05, 1.0)
+    private val jawFilter = OneEuroFilter(30.0, 2.4, 0.25, 1.0)
+    private var reusableOut: FloatArray = FloatArray(0)
 
     fun smooth(
         rawPointsXY: FloatArray,
@@ -81,15 +82,20 @@ class LandmarkOneEuroSmoother {
         smoothingStrength: Float,
     ): FloatArray {
         val tSec = timestampMs / 1000.0
-        val minCutoff = 4.2 - smoothingStrength * 2.8
-        val beta = 0.65 - smoothingStrength * 0.35
+        // High-responsiveness tuning: eliminates trailing lag during fast turns/running while calming stillness
+        val s = smoothingStrength.coerceIn(0f, 1f)
+        val minCutoff = 3.8 - s * 2.4
+        val beta = 1.65 - s * 0.85
 
         if (filtersX.size != landmarkCount) {
             filtersX = Array(landmarkCount) { OneEuroFilter(30.0, minCutoff, beta, 1.0) }
             filtersY = Array(landmarkCount) { OneEuroFilter(30.0, minCutoff, beta, 1.0) }
         }
 
-        val out = FloatArray(landmarkCount * 2)
+        if (reusableOut.size != landmarkCount * 2) {
+            reusableOut = FloatArray(landmarkCount * 2)
+        }
+        val out = reusableOut
         for (i in 0 until landmarkCount) {
             filtersX[i].updateParams(minCutoff, beta)
             filtersY[i].updateParams(minCutoff, beta)

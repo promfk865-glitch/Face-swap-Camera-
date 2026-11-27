@@ -7,7 +7,9 @@ import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.model.CameraSettings
+import com.example.model.MaskOverlayId
 import com.example.model.VideoResolution
+import com.example.model.VoicePresetId
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -21,6 +23,9 @@ class SettingsRepository(private val context: Context) {
         val BLEND_OPACITY = floatPreferencesKey("blend_opacity")
         val RESOLUTION = stringPreferencesKey("resolution")
         val IS_MIRRORED = booleanPreferencesKey("is_mirrored")
+        val MASK_OVERLAY_ID = stringPreferencesKey("mask_overlay_id")
+        val VOICE_PRESET = stringPreferencesKey("voice_preset")
+        val DUB_CUSTOM_AUDIO = booleanPreferencesKey("dub_custom_audio")
     }
 
     val settingsFlow: Flow<CameraSettings> = context.settingsDataStore.data.map { prefs ->
@@ -34,6 +39,9 @@ class SettingsRepository(private val context: Context) {
             blendOpacity = (prefs[Keys.BLEND_OPACITY] ?: 0.92f).coerceIn(0.2f, 1f),
             resolution = resolution,
             isMirrored = prefs[Keys.IS_MIRRORED] ?: true,
+            maskOverlayId = MaskOverlayId.fromId(prefs[Keys.MASK_OVERLAY_ID]),
+            voicePreset = VoicePresetId.fromId(prefs[Keys.VOICE_PRESET]),
+            dubCustomAudio = prefs[Keys.DUB_CUSTOM_AUDIO] ?: true,
         )
     }
 
@@ -65,6 +73,24 @@ class SettingsRepository(private val context: Context) {
     suspend fun setMirrored(mirrored: Boolean) {
         context.settingsDataStore.edit { prefs ->
             prefs[Keys.IS_MIRRORED] = mirrored
+        }
+    }
+
+    suspend fun setMaskOverlayId(maskId: MaskOverlayId) {
+        context.settingsDataStore.edit { prefs ->
+            prefs[Keys.MASK_OVERLAY_ID] = maskId.id
+        }
+    }
+
+    suspend fun setVoicePreset(preset: VoicePresetId) {
+        context.settingsDataStore.edit { prefs ->
+            prefs[Keys.VOICE_PRESET] = preset.id
+        }
+    }
+
+    suspend fun setDubCustomAudio(dub: Boolean) {
+        context.settingsDataStore.edit { prefs ->
+            prefs[Keys.DUB_CUSTOM_AUDIO] = dub
         }
     }
 }

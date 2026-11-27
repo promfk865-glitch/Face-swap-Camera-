@@ -12,12 +12,15 @@ import {
   Loader2,
   Pause,
   Play,
+  Sparkles,
   Users,
+  Volume2,
 } from 'lucide-react';
 import type { DemoFaceMeta } from '../data/demoFaces';
 import { createResilientLandmarker, loadMediaPipeVision } from '../utils/faceDetectHelper';
 import { buildFaceMeshTopology } from '../utils/faceMeshTriangulation';
 import { FaceWarpGlRenderer, type FaceSwapDrawTarget } from '../utils/faceWarpGl';
+import { MASK_OVERLAY_PRESETS, type MaskOverlayId } from '../utils/maskOverlay2d';
 import { LandmarkOneEuroSmoother } from '../utils/oneEuroFilter';
 import {
   ProfileHeadTracker,
@@ -26,6 +29,11 @@ import {
   type DetectedVideoPerson,
   type VideoTrajectoryKeyframe,
 } from '../utils/videoFaceTracker';
+import {
+  createProcessedVoiceSession,
+  VOICE_PRESETS,
+  type VoicePresetId,
+} from '../utils/voiceChanger';
 
 export interface CharacterAsset extends DemoFaceMeta {
   image: HTMLImageElement;
@@ -39,6 +47,12 @@ interface VideoSwapStudioProps {
   imageLandmarker: FaceLandmarker | null;
   opacity: number;
   smoothing: number;
+  maskOverlayId: MaskOverlayId;
+  voicePreset: VoicePresetId;
+  customAudioBlob: Blob | null;
+  dubCustomAudio: boolean;
+  onSelectMaskOverlay: (id: MaskOverlayId) => void;
+  onOpenVoiceModal: () => void;
   onUploadCharacterFace: (e: React.ChangeEvent<HTMLInputElement>) => void;
   onSavedVideo: (msg: string) => void;
   onError: (msg: string) => void;
@@ -64,6 +78,12 @@ export const VideoSwapStudio: React.FC<VideoSwapStudioProps> = ({
   loadedFacesMap,
   opacity,
   smoothing,
+  maskOverlayId,
+  voicePreset,
+  customAudioBlob,
+  dubCustomAudio,
+  onSelectMaskOverlay,
+  onOpenVoiceModal,
   onUploadCharacterFace,
   onSavedVideo,
   onError,
@@ -71,7 +91,6 @@ export const VideoSwapStudio: React.FC<VideoSwapStudioProps> = ({
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const frameCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const detectCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const uploadCharRef = useRef<HTMLInputElement | null>(null);
   const rendererRef = useRef<FaceWarpGlRenderer | null>(null);
@@ -93,6 +112,7 @@ export const VideoSwapStudio: React.FC<VideoSwapStudioProps> = ({
   const [durationSec, setDurationSec] = useState(0);
   const [isExporting, setIsExporting] = useState(false);
   const [exportProgress, setExportProgress] = useState(0);
+  const [showMasksRow, setShowMasksRow] = useState(false);
 
   peopleRef.current = people;
 
@@ -100,6 +120,8 @@ export const VideoSwapStudio: React.FC<VideoSwapStudioProps> = ({
   opacityRef.current = opacity;
   const smoothingRef = useRef(smoothing);
   smoothingRef.current = smoothing;
+  const maskOverlayRef = useRef(maskOverlayId);
+  maskOverlayRef.current = maskOverlayId;
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -141,17 +163,13 @@ export const VideoSwapStudio: React.FC<VideoSwapStudioProps> = ({
         if (cancelled) return;
         setDurationSec(video.duration || 0);
 
-        const maxSide = 960;
+        // Lightweight HD cap (720p) keeps WebGL rendering & export super fast and lag-free
+        const maxSide = 720;
         const scale = Math.min(1, maxSide / Math.max(1, video.videoWidth, video.videoHeight));
         const renderW = Math.max(160, Math.round(video.videoWidth * scale));
         const renderH = Math.max(160, Math.round(video.videoHeight * scale));
         targetCanvas.width = renderW;
         targetCanvas.height = renderH;
-
-        const fc = document.createElement('canvas');
-        fc.width = renderW;
-        fc.height = renderH;
-        frameCanvasRef.current = fc;
         detectCanvasRef.current = document.createElement('canvas');
 
         const vision = await loadMediaPipeVision();
@@ -193,31 +211,44 @@ export const VideoSwapStudio: React.FC<VideoSwapStudioProps> = ({
       cancelled = true;
       videoLmRef.current?.close();
       imageLmRef.current?.close();
+      renderer.dispose();
+      if (rendererRef.current === renderer) {
+        rendererRef.current = null;
+      }
     };
   }, [videoUrl]);
+
+  useEffect(() => {
+    const renderer = rendererRef.current;
+    if (!renderer || loadedFacesMap.size === 0) return;
+    const entries = Array.from(loadedFacesMap.values()).map((asset) => ({
+      faceKey: asset.id,
+      image: asset.image,
+      srcLandmarks: asset.landmarks,
+    }));
+    renderer.preloadCharacterAssets(entries);
+  }, [loadedFacesMap, isScanning]);
 
   const renderCurrentVideoFrame = (monotonicMs: number) => {
     const video = videoRef.current;
     const canvas = canvasRef.current;
-    const fc = frameCanvasRef.current;
     const detectCanvas = detectCanvasRef.current;
     const renderer = rendererRef.current;
     const vLm = videoLmRef.current;
     const iLm = imageLmRef.current;
-    if (!video || !canvas || !fc || !detectCanvas || !renderer || video.readyState < 2) return;
+    if (!video || !canvas || !detectCanvas || !renderer || video.readyState < 2) return;
 
-    const ctx = fc.getContext('2d');
-    if (!ctx) return;
-    ctx.drawImage(video, 0, 0, fc.width, fc.height);
+    const stagedFrame = renderer.stageSourceFrame(video, canvas.width, canvas.height);
 
     const targets: FaceSwapDrawTarget[] = [];
+    const maskLandmarksList: Array<Array<{ x: number; y: number; z?: number }>> = [];
     const videoTimeMs = Math.round((video.currentTime || 0) * 1000);
 
     if ((vLm || iLm) && peopleRef.current.length > 0) {
       const resolved = resolveVideoFacesWithTrajectory(
         vLm,
         iLm,
-        fc,
+        stagedFrame,
         detectCanvas,
         peopleRef.current,
         anchorsRef.current,
@@ -230,6 +261,7 @@ export const VideoSwapStudio: React.FC<VideoSwapStudioProps> = ({
       );
 
       for (const m of resolved) {
+        maskLandmarksList.push(m.smoothedLandmarks);
         if (!m.assignedFaceId) continue;
         const asset = loadedFacesMap.get(m.assignedFaceId);
         if (!asset) continue;
@@ -245,16 +277,32 @@ export const VideoSwapStudio: React.FC<VideoSwapStudioProps> = ({
       }
     }
 
-    renderer.renderMultiFaceFrame(fc, canvas.width, canvas.height, false, targets, opacityRef.current);
+    renderer.renderMultiFaceFrame(
+      stagedFrame,
+      canvas.width,
+      canvas.height,
+      false,
+      targets,
+      opacityRef.current,
+      maskOverlayRef.current,
+      maskLandmarksList,
+    );
   };
 
   useEffect(() => {
     if (isScanning) return;
     let rafId = 0;
+    let vfcId = 0;
+    let cancelled = false;
     let lastMonotonic = performance.now();
     let lastVideoTime = -1;
 
-    const loop = () => {
+    const videoWithCb = videoRef.current as (HTMLVideoElement & {
+      requestVideoFrameCallback?: (cb: () => void) => number;
+      cancelVideoFrameCallback?: (handle: number) => void;
+    }) | null;
+
+    const processFrame = () => {
       const video = videoRef.current;
       if (video && video.readyState >= 2) {
         if (video.currentTime !== lastVideoTime) {
@@ -268,10 +316,23 @@ export const VideoSwapStudio: React.FC<VideoSwapStudioProps> = ({
           setIsPlaying(false);
         }
       }
+    };
+
+    if (videoWithCb?.requestVideoFrameCallback) {
+      const onVideoFrame = () => {
+        if (cancelled) return;
+        processFrame();
+        vfcId = videoWithCb.requestVideoFrameCallback!(onVideoFrame);
+      };
+      vfcId = videoWithCb.requestVideoFrameCallback(onVideoFrame);
+    }
+
+    const loop = () => {
+      if (cancelled) return;
+      processFrame();
       rafId = requestAnimationFrame(loop);
     };
 
-    // Draw initial frame
     const initialTimer = window.setTimeout(() => {
       const now = Math.max(performance.now(), lastMonotonic + 1);
       lastMonotonic = now;
@@ -280,10 +341,14 @@ export const VideoSwapStudio: React.FC<VideoSwapStudioProps> = ({
 
     rafId = requestAnimationFrame(loop);
     return () => {
+      cancelled = true;
       window.clearTimeout(initialTimer);
       cancelAnimationFrame(rafId);
+      if (vfcId && videoWithCb?.cancelVideoFrameCallback) {
+        videoWithCb.cancelVideoFrameCallback(vfcId);
+      }
     };
-  }, [isScanning, people, opacity]);
+  }, [isScanning, people, opacity, maskOverlayId]);
 
   const handleAssignFace = (faceId: string | null) => {
     if (!selectedPersonId) return;
@@ -349,16 +414,34 @@ export const VideoSwapStudio: React.FC<VideoSwapStudioProps> = ({
     const canvasStream = canvas.captureStream(30);
     const tracks = [...canvasStream.getVideoTracks()];
 
-    // Preserve original video audio track when supported
     const videoAny = video as HTMLVideoElement & {
       captureStream?: () => MediaStream;
       mozCaptureStream?: () => MediaStream;
     };
+    let voiceCleanup: (() => void) | null = null;
     try {
-      const origStream = videoAny.captureStream?.() ?? videoAny.mozCaptureStream?.();
-      const audioTracks = origStream?.getAudioTracks() ?? [];
-      if (audioTracks.length > 0) {
-        tracks.push(audioTracks[0]);
+      const origStream = videoAny.captureStream?.() ?? videoAny.mozCaptureStream?.() ?? null;
+      const needsVoiceDsp =
+        voicePreset !== 'original' || (dubCustomAudio && customAudioBlob !== null);
+
+      if (needsVoiceDsp) {
+        const session = await createProcessedVoiceSession(
+          origStream,
+          voicePreset,
+          customAudioBlob,
+          dubCustomAudio,
+          false,
+        );
+        voiceCleanup = session.cleanup;
+        const processedAudio = session.audioStream.getAudioTracks();
+        if (processedAudio.length > 0) {
+          tracks.push(processedAudio[0]);
+        }
+      } else {
+        const audioTracks = origStream?.getAudioTracks() ?? [];
+        if (audioTracks.length > 0) {
+          tracks.push(audioTracks[0]);
+        }
       }
     } catch {
       // Proceed cleanly with video stream if browser restricts audio capture
@@ -374,7 +457,10 @@ export const VideoSwapStudio: React.FC<VideoSwapStudioProps> = ({
     const ext = mimeType.includes('mp4') ? 'mp4' : 'webm';
     const fileName = `FaceSwapVideo_${Date.now()}.${ext}`;
     const chunks: Blob[] = [];
-    const recorder = new MediaRecorder(combined, { mimeType });
+    const recorder = new MediaRecorder(combined, {
+      mimeType,
+      videoBitsPerSecond: 3_500_000,
+    });
     recorder.ondataavailable = (ev) => {
       if (ev.data.size > 0) chunks.push(ev.data);
     };
@@ -387,6 +473,7 @@ export const VideoSwapStudio: React.FC<VideoSwapStudioProps> = ({
 
     recorder.onstop = async () => {
       window.clearInterval(progressTimer);
+      voiceCleanup?.();
       setExportProgress(100);
       const blob = new Blob(chunks, { type: mimeType });
 
@@ -413,7 +500,7 @@ export const VideoSwapStudio: React.FC<VideoSwapStudioProps> = ({
       a.href = dlUrl;
       a.download = fileName;
       a.click();
-      setTimeout(() => URL.revokeObjectURL(dlUrl), 5000);
+      setTimeout(() => URL.revokeObjectURL(urlOrBlob(dlUrl)), 5000);
       onSavedVideo('Swapped video saved • ভিডিও সেভ হয়েছে');
       setIsExporting(false);
     };
@@ -433,6 +520,7 @@ export const VideoSwapStudio: React.FC<VideoSwapStudioProps> = ({
       await video.play();
     } catch {
       window.clearInterval(progressTimer);
+      voiceCleanup?.();
       if (recorder.state !== 'inactive') recorder.stop();
       setIsExporting(false);
       onError('Could not play video for export • ভিডিও এক্সপোর্ট করা যায়নি');
@@ -440,6 +528,7 @@ export const VideoSwapStudio: React.FC<VideoSwapStudioProps> = ({
   };
 
   const selectedPerson = people.find((p) => p.id === selectedPersonId) ?? null;
+  const activeVoicePreset = VOICE_PRESETS.find((v) => v.id === voicePreset) ?? VOICE_PRESETS[0];
 
   return (
     <div
@@ -557,7 +646,7 @@ export const VideoSwapStudio: React.FC<VideoSwapStudioProps> = ({
         )}
       </div>
 
-      {/* Playback Controls + Multi-Person Selector + Face Assignment Deck */}
+      {/* Controls + Detected Faces + 2D Masks + Voice + Face Assignment Deck */}
       <div
         style={{
           background: '#111521',
@@ -565,17 +654,17 @@ export const VideoSwapStudio: React.FC<VideoSwapStudioProps> = ({
           padding: '10px 12px calc(env(safe-area-inset-bottom, 12px) + 12px)',
           display: 'flex',
           flexDirection: 'column',
-          gap: 10,
+          gap: 8,
         }}
       >
-        {/* Scrubber */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+        {/* Scrubber + Quick Mask / Voice pills */}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
           <button
             onClick={togglePlay}
             disabled={isScanning || isExporting}
             style={{
-              width: 40,
-              height: 40,
+              width: 38,
+              height: 38,
               borderRadius: 12,
               border: '1px solid rgba(255,255,255,0.14)',
               background: 'rgba(255,255,255,0.06)',
@@ -587,7 +676,7 @@ export const VideoSwapStudio: React.FC<VideoSwapStudioProps> = ({
               flexShrink: 0,
             }}
           >
-            {isPlaying ? <Pause size={18} /> : <Play size={18} />}
+            {isPlaying ? <Pause size={17} /> : <Play size={17} />}
           </button>
           <input
             type="range"
@@ -598,15 +687,88 @@ export const VideoSwapStudio: React.FC<VideoSwapStudioProps> = ({
             onChange={(e) => handleSeek(Number(e.target.value))}
             style={{ flex: 1, accentColor: '#00E5C3' }}
           />
-          <span style={{ fontSize: 11, color: '#9CA3B8', minWidth: 44, textAlign: 'right' }}>
+          <span style={{ fontSize: 11, color: '#9CA3B8', minWidth: 38, textAlign: 'right' }}>
             {currentTimeSec.toFixed(1)}s
           </span>
+          <button
+            onClick={() => setShowMasksRow((v) => !v)}
+            style={{
+              padding: '6px 9px',
+              borderRadius: 10,
+              border: `1px solid ${maskOverlayId !== 'none' || showMasksRow ? '#00E5C3' : 'rgba(255,255,255,0.14)'}`,
+              background: maskOverlayId !== 'none' || showMasksRow ? 'rgba(0,229,195,0.16)' : 'rgba(255,255,255,0.05)',
+              color: '#F8FAFC',
+              display: 'flex',
+              alignItems: 'center',
+              gap: 4,
+              fontSize: 10,
+              fontWeight: 700,
+              cursor: 'pointer',
+              flexShrink: 0,
+            }}
+          >
+            <Sparkles size={13} color="#00E5C3" />
+            <span>Mask</span>
+          </button>
+          <button
+            onClick={onOpenVoiceModal}
+            style={{
+              padding: '6px 9px',
+              borderRadius: 10,
+              border: `1px solid ${voicePreset !== 'original' ? '#00E5C3' : 'rgba(255,255,255,0.14)'}`,
+              background: voicePreset !== 'original' ? 'rgba(0,229,195,0.16)' : 'rgba(255,255,255,0.05)',
+              color: '#F8FAFC',
+              display: 'flex',
+              alignItems: 'center',
+              gap: 4,
+              fontSize: 10,
+              fontWeight: 700,
+              cursor: 'pointer',
+              flexShrink: 0,
+            }}
+          >
+            <Volume2 size={13} color="#00E5C3" />
+            <span>{activeVoicePreset.emoji}</span>
+          </button>
         </div>
+
+        {/* Optional Static 2D Mask Filter Strip */}
+        {showMasksRow && (
+          <div className="no-scrollbar" style={{ display: 'flex', gap: 6, overflowX: 'auto', paddingBottom: 2 }}>
+            {MASK_OVERLAY_PRESETS.map((m) => {
+              const active = maskOverlayId === m.id;
+              return (
+                <button
+                  key={m.id}
+                  onClick={() => onSelectMaskOverlay(m.id)}
+                  style={{
+                    padding: '5px 10px',
+                    borderRadius: 999,
+                    border: active ? '1.5px solid #00E5C3' : '1px solid rgba(255,255,255,0.14)',
+                    background: active ? 'rgba(0,229,195,0.16)' : 'rgba(255,255,255,0.04)',
+                    color: '#F8FAFC',
+                    fontSize: 10,
+                    fontWeight: 600,
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 4,
+                    whiteSpace: 'nowrap',
+                    cursor: 'pointer',
+                    flexShrink: 0,
+                  }}
+                >
+                  <span>{m.emoji}</span>
+                  <span>{m.nameEn} • {m.nameBn}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
 
         {/* Detected Faces Row */}
         {people.length > 0 && (
           <div>
-            <div style={{ fontSize: 11, color: '#9CA3B8', marginBottom: 6 }}>
+            <div style={{ fontSize: 11, color: '#9CA3B8', marginBottom: 4 }}>
               1. Tap a face in video • ভিডিওর মুখ বেছে নিন ({people.length} found):
             </div>
             <div className="no-scrollbar" style={{ display: 'flex', gap: 8, overflowX: 'auto' }}>
@@ -623,7 +785,7 @@ export const VideoSwapStudio: React.FC<VideoSwapStudioProps> = ({
                       display: 'flex',
                       alignItems: 'center',
                       gap: 8,
-                      padding: '6px 10px',
+                      padding: '5px 10px',
                       borderRadius: 14,
                       border: isSelected ? '2px solid #00E5C3' : '1px solid rgba(255,255,255,0.12)',
                       background: isSelected ? 'rgba(0,229,195,0.14)' : 'rgba(255,255,255,0.04)',
@@ -636,7 +798,7 @@ export const VideoSwapStudio: React.FC<VideoSwapStudioProps> = ({
                       <img
                         src={person.thumbnailUrl}
                         alt={person.labelEn}
-                        style={{ width: 38, height: 38, borderRadius: 10, objectFit: 'cover' }}
+                        style={{ width: 34, height: 34, borderRadius: 10, objectFit: 'cover' }}
                       />
                     )}
                     <div style={{ textAlign: 'left' }}>
@@ -656,15 +818,15 @@ export const VideoSwapStudio: React.FC<VideoSwapStudioProps> = ({
         {/* Swap Target Face Carousel */}
         {selectedPerson && (
           <div>
-            <div style={{ fontSize: 11, color: '#9CA3B8', marginBottom: 6 }}>
+            <div style={{ fontSize: 11, color: '#9CA3B8', marginBottom: 4 }}>
               2. Replace {selectedPerson.labelEn} ({selectedPerson.labelBn}) with • নতুন মুখ দিন:
             </div>
             <div className="no-scrollbar" style={{ display: 'flex', gap: 8, overflowX: 'auto' }}>
               <button
                 onClick={() => handleAssignFace(null)}
                 style={{
-                  minWidth: 64,
-                  height: 74,
+                  minWidth: 62,
+                  height: 70,
                   borderRadius: 14,
                   background: 'rgba(20,24,36,0.9)',
                   border: selectedPerson.assignedFaceId === null ? '2px solid #00E5C3' : '1px solid rgba(255,255,255,0.12)',
@@ -691,8 +853,8 @@ export const VideoSwapStudio: React.FC<VideoSwapStudioProps> = ({
                     onClick={() => handleAssignFace(face.id)}
                     style={{
                       position: 'relative',
-                      minWidth: 66,
-                      height: 74,
+                      minWidth: 64,
+                      height: 70,
                       borderRadius: 14,
                       padding: 4,
                       background: active ? 'rgba(0,229,195,0.16)' : 'rgba(20,24,36,0.9)',
@@ -709,7 +871,7 @@ export const VideoSwapStudio: React.FC<VideoSwapStudioProps> = ({
                     <img
                       src={face.src}
                       alt={face.nameEn}
-                      style={{ width: 40, height: 40, borderRadius: 10, objectFit: 'cover' }}
+                      style={{ width: 38, height: 38, borderRadius: 10, objectFit: 'cover' }}
                     />
                     <span style={{ fontSize: 9, fontWeight: 600 }}>{face.nameEn}</span>
                     <span style={{ fontSize: 8, color: '#9CA3B8' }}>{face.nameBn}</span>
@@ -739,8 +901,8 @@ export const VideoSwapStudio: React.FC<VideoSwapStudioProps> = ({
               <button
                 onClick={() => uploadCharRef.current?.click()}
                 style={{
-                  minWidth: 68,
-                  height: 74,
+                  minWidth: 66,
+                  height: 70,
                   borderRadius: 14,
                   background: 'rgba(20,24,36,0.9)',
                   border: '1px dashed rgba(0,229,195,0.55)',
@@ -772,3 +934,7 @@ export const VideoSwapStudio: React.FC<VideoSwapStudioProps> = ({
     </div>
   );
 };
+
+function urlOrBlob(url: string) {
+  return url;
+}

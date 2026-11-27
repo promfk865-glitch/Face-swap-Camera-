@@ -18,7 +18,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
@@ -35,9 +34,10 @@ import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -64,7 +64,9 @@ import coil.compose.AsyncImage
 import com.example.model.CharacterFace
 import com.example.model.DetectedVideoPerson
 import com.example.model.FaceSource
+import com.example.model.MaskOverlayId
 import com.example.model.VideoStudioState
+import com.example.model.VoicePresetId
 import com.example.ui.theme.MintCyan
 import com.example.ui.theme.MintCyanDim
 import com.example.ui.theme.ObsidianBg
@@ -73,15 +75,20 @@ import com.example.ui.theme.SurfaceGlass
 import com.example.ui.theme.SurfaceStroke
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
+import java.io.File
 
 @Composable
 fun VideoSwapScreen(
     studioState: VideoStudioState,
     faces: List<CharacterFace>,
+    voicePreset: VoicePresetId,
     onBack: () -> Unit,
     onSelectPerson: (String) -> Unit,
     onAssignFaceToSelected: (String?) -> Unit,
+    onSelectMask: (MaskOverlayId) -> Unit,
+    onOpenVoiceSheet: () -> Unit,
     onUploadCharacterFace: (android.net.Uri) -> Unit,
+    onEditFacePins: (String) -> Unit,
     onTogglePlay: () -> Unit,
     onSeek: (Long) -> Unit,
     onExportVideo: () -> Unit,
@@ -123,6 +130,7 @@ fun VideoSwapScreen(
                 color = SurfaceGlass,
                 shape = RoundedCornerShape(12.dp),
                 border = BorderStroke(1.dp, SurfaceStroke),
+                modifier = Modifier.testTag("video_studio_back_button"),
             ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
@@ -136,7 +144,7 @@ fun VideoSwapScreen(
                         modifier = Modifier.size(16.dp),
                     )
                     Text(
-                        text = "Camera • ক্যামেরা",
+                        text = "Camera",
                         style = MaterialTheme.typography.labelMedium,
                         color = TextPrimary,
                     )
@@ -145,42 +153,57 @@ fun VideoSwapScreen(
 
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Icon(
-                    imageVector = Icons.Filled.VideoLibrary,
-                    contentDescription = null,
-                    tint = MintCyan,
-                    modifier = Modifier.size(18.dp),
-                )
-                Text(
-                    text = "Video Studio",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = TextPrimary,
-                )
-            }
+                Surface(
+                    onClick = onOpenVoiceSheet,
+                    color = if (voicePreset != VoicePresetId.ORIGINAL) MintCyanDim else SurfaceGlass,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, if (voicePreset != VoicePresetId.ORIGINAL) MintCyan else SurfaceStroke),
+                    modifier = Modifier.testTag("video_studio_voice_button"),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.GraphicEq,
+                            contentDescription = "Voice • কণ্ঠ",
+                            tint = MintCyan,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = voicePreset.nameEn,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (voicePreset != VoicePresetId.ORIGINAL) MintCyan else TextPrimary,
+                        )
+                    }
+                }
 
-            Button(
-                onClick = onExportVideo,
-                enabled = !studioState.isScanning && !studioState.isExporting && studioState.detectedPeople.isNotEmpty(),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = MintCyan,
-                    contentColor = ObsidianBg,
-                ),
-                shape = RoundedCornerShape(12.dp),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Download,
-                    contentDescription = null,
-                    modifier = Modifier.size(16.dp),
-                )
-                Spacer(modifier = Modifier.width(4.dp))
-                Text(
-                    text = if (studioState.isExporting) "${studioState.exportProgress}%" else "Save • সেভ",
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.Bold,
-                )
+                Button(
+                    onClick = onExportVideo,
+                    enabled = !studioState.isScanning && !studioState.isExporting && studioState.detectedPeople.isNotEmpty(),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MintCyan,
+                        contentColor = ObsidianBg,
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    modifier = Modifier.testTag("video_studio_save_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Download,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = if (studioState.isExporting) "${studioState.exportProgress}%" else "Save • সেভ",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
             }
         }
 
@@ -228,14 +251,14 @@ fun VideoSwapScreen(
             }
         }
 
-        // Controls + Detected Faces + Swap Target Deck
+        // Controls + 2D Mask Strip + Detected Faces + Swap Target Deck
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(SurfaceCard)
                 .navigationBarsPadding()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             // Timeline Scrubber
             Row(
@@ -248,7 +271,9 @@ fun VideoSwapScreen(
                     color = SurfaceGlass,
                     shape = RoundedCornerShape(12.dp),
                     border = BorderStroke(1.dp, SurfaceStroke),
-                    modifier = Modifier.size(42.dp),
+                    modifier = Modifier
+                        .size(44.dp)
+                        .testTag("video_studio_play_button"),
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
@@ -277,9 +302,39 @@ fun VideoSwapScreen(
                 )
             }
 
+            // 2D Mask Overlay Quick Strip
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.testTag("video_mask_strip"),
+            ) {
+                items(MaskOverlayId.entries, key = { it.id }) { mask ->
+                    val selected = studioState.maskOverlayId == mask
+                    Surface(
+                        onClick = { onSelectMask(mask) },
+                        color = if (selected) MintCyanDim else SurfaceGlass,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, if (selected) MintCyan else SurfaceStroke),
+                        modifier = Modifier.testTag("video_mask_${mask.id}"),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text(mask.badge, fontSize = 12.sp)
+                            Text(
+                                text = mask.nameEn,
+                                fontSize = 10.sp,
+                                color = if (selected) MintCyan else TextPrimary,
+                            )
+                        }
+                    }
+                }
+            }
+
             if (studioState.detectedPeople.isNotEmpty()) {
                 Text(
-                    text = "1. Select person in video • ভিডিওর মুখ বেছে নিন (${studioState.detectedPeople.size}):",
+                    text = "1. Select person • মুখ বেছে নিন (${studioState.detectedPeople.size}):",
                     style = MaterialTheme.typography.labelSmall,
                     color = TextMuted,
                 )
@@ -296,11 +351,37 @@ fun VideoSwapScreen(
             }
 
             if (selectedPerson != null) {
-                Text(
-                    text = "2. Replace ${selectedPerson.labelEn} (${selectedPerson.labelBn}) • নতুন মুখ দিন:",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = TextMuted,
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "2. Replace ${selectedPerson.labelEn} • নতুন মুখ দিন:",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextMuted,
+                    )
+                    val assignedFace = faces.firstOrNull { it.id == selectedPerson.assignedFaceId }
+                    if (assignedFace != null && assignedFace.isCustom) {
+                        Surface(
+                            onClick = { onEditFacePins(assignedFace.id) },
+                            color = SurfaceGlass,
+                            shape = RoundedCornerShape(999.dp),
+                            border = BorderStroke(1.dp, MintCyan.copy(alpha = 0.5f)),
+                            modifier = Modifier.testTag("video_studio_edit_pins_button"),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(Icons.Filled.Edit, contentDescription = null, tint = MintCyan, modifier = Modifier.size(12.dp))
+                                Text("Pin Joints", fontSize = 10.sp, color = MintCyan)
+                            }
+                        }
+                    }
+                }
+
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     item(key = "orig") {
                         Surface(
@@ -349,6 +430,12 @@ fun VideoSwapScreen(
                                         )
                                         is FaceSource.UploadedUri -> AsyncImage(
                                             model = src.uri,
+                                            contentDescription = face.nameEn,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier.size(40.dp).clip(RoundedCornerShape(10.dp)),
+                                        )
+                                        is FaceSource.SavedFile -> AsyncImage(
+                                            model = File(src.filePath),
                                             contentDescription = face.nameEn,
                                             contentScale = ContentScale.Crop,
                                             modifier = Modifier.size(40.dp).clip(RoundedCornerShape(10.dp)),

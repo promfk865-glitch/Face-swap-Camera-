@@ -265,9 +265,9 @@ export async function scanVideoForPeople(
 export class ProfileHeadTracker {
   private lumCanvas: HTMLCanvasElement | null = null;
   private lumCtx: CanvasRenderingContext2D | null = null;
-  private readonly gridW = 112;
-  private readonly gridH = 112;
-  private lumBuf = new Float32Array(112 * 112);
+  private readonly gridW = 80;
+  private readonly gridH = 80;
+  private lumBuf = new Float32Array(80 * 80);
   private templates = new Map<string, { patch: Float32Array; mean: number; std: number; boxNorm: number }>();
 
   constructor() {
@@ -527,11 +527,11 @@ export function resolveVideoFacesWithTrajectory(
     };
   });
 
-  // 1) Fast downscaled full-frame pass -> IMAGE -> shadow-lifted trajectory ROI
+  // 1) Fast lightweight 320px full-frame pass -> IMAGE -> shadow-lifted trajectory ROI
   let res: { faceLandmarks: NormalizedLandmark[][]; faceBlendshapes?: Classifications[] } = {
     faceLandmarks: [],
   };
-  const scale = Math.min(1, 480 / Math.max(1, sourceCanvas.width, sourceCanvas.height));
+  const scale = Math.min(1, 320 / Math.max(1, sourceCanvas.width, sourceCanvas.height));
   const dw = Math.max(128, Math.round(sourceCanvas.width * scale));
   const dh = Math.max(128, Math.round(sourceCanvas.height * scale));
   if (detectCanvas.width !== dw || detectCanvas.height !== dh) {

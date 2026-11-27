@@ -3,12 +3,17 @@ package com.example.camera
 import android.annotation.SuppressLint
 import android.content.ContentValues
 import android.content.Context
+import android.media.CamcorderProfile
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
 import android.util.Log
 import android.util.Rational
+import android.util.Size
 import android.view.Surface
+import androidx.annotation.OptIn
+import androidx.camera.camera2.interop.Camera2CameraInfo
+import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.CameraEffect
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
@@ -17,6 +22,7 @@ import androidx.camera.core.UseCaseGroup
 import androidx.camera.core.ViewPort
 import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.FallbackStrategy
 import androidx.camera.video.MediaStoreOutputOptions
@@ -71,6 +77,16 @@ class CameraEngine(
                     .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
                     .build()
 
+                val analysisResolutionSelector = ResolutionSelector.Builder()
+                    .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+                    .setResolutionStrategy(
+                        ResolutionStrategy(
+                            Size(640, 480),
+                            ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER,
+                        ),
+                    )
+                    .build()
+
                 val preview = Preview.Builder()
                     .setResolutionSelector(resolutionSelector)
                     .build()
@@ -79,7 +95,7 @@ class CameraEngine(
                     }
 
                 val imageAnalysis = ImageAnalysis.Builder()
-                    .setResolutionSelector(resolutionSelector)
+                    .setResolutionSelector(analysisResolutionSelector)
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                     .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
                     .build()
@@ -91,21 +107,37 @@ class CameraEngine(
 
                 surfaceProcessor.isFrontCamera = isFrontCamera
 
-                val recorder = Recorder.Builder()
-                    .setQualitySelector(
-                        QualitySelector.from(
-                            resolution.cameraQuality,
-                            FallbackStrategy.higherQualityOrLowerThan(resolution.cameraQuality),
-                        ),
-                    )
-                    .build()
-                val video = VideoCapture.Builder(recorder)
-                    .setMirrorMode(androidx.camera.core.MirrorMode.MIRROR_MODE_OFF)
-                    .build()
+                val selector = if (isFrontCamera) {
+                    CameraSelector.DEFAULT_FRONT_CAMERA
+                } else {
+                    CameraSelector.DEFAULT_BACK_CAMERA
+                }
+
+                val supportsVideoCapture = hasAnyEncoderProfiles(provider, selector)
+                val video = if (supportsVideoCapture) {
+                    val recorder = Recorder.Builder()
+                        .setQualitySelector(
+                            QualitySelector.from(
+                                resolution.cameraQuality,
+                                FallbackStrategy.higherQualityOrLowerThan(resolution.cameraQuality),
+                            ),
+                        )
+                        .build()
+                    VideoCapture.Builder(recorder)
+                        .setMirrorMode(androidx.camera.core.MirrorMode.MIRROR_MODE_OFF)
+                        .build()
+                } else {
+                    null
+                }
                 videoCapture = video
 
+                val effectTargets = if (video != null) {
+                    CameraEffect.PREVIEW or CameraEffect.VIDEO_CAPTURE
+                } else {
+                    CameraEffect.PREVIEW
+                }
                 val effect = FaceSwapCameraEffect(
-                    targets = CameraEffect.PREVIEW or CameraEffect.VIDEO_CAPTURE,
+                    targets = effectTargets,
                     executor = surfaceProcessor.glExecutor,
                     processor = surfaceProcessor,
                     errorListener = Consumer { err ->
@@ -123,15 +155,9 @@ class CameraEngine(
                     .setViewPort(viewPort)
                     .addUseCase(preview)
                     .addUseCase(imageAnalysis)
-                    .addUseCase(video)
+                    .apply { if (video != null) addUseCase(video) }
                     .addEffect(effect)
                     .build()
-
-                val selector = if (isFrontCamera) {
-                    CameraSelector.DEFAULT_FRONT_CAMERA
-                } else {
-                    CameraSelector.DEFAULT_BACK_CAMERA
-                }
 
                 provider.unbindAll()
                 provider.bindToLifecycle(lifecycleOwner, selector, useCaseGroup)
@@ -142,13 +168,50 @@ class CameraEngine(
         }, ContextCompat.getMainExecutor(context))
     }
 
+    @OptIn(ExperimentalCamera2Interop::class)
+    private fun hasAnyEncoderProfiles(
+        provider: ProcessCameraProvider,
+        selector: CameraSelector,
+    ): Boolean {
+        return try {
+            if (!provider.hasCamera(selector)) return false
+            val camInfo = provider.getCameraInfo(selector)
+            val camId = Camera2CameraInfo.from(camInfo).cameraId
+            val qualities = intArrayOf(
+                CamcorderProfile.QUALITY_HIGH,
+                CamcorderProfile.QUALITY_2160P,
+                CamcorderProfile.QUALITY_1080P,
+                CamcorderProfile.QUALITY_720P,
+                CamcorderProfile.QUALITY_480P,
+                CamcorderProfile.QUALITY_CIF,
+                CamcorderProfile.QUALITY_QVGA,
+                CamcorderProfile.QUALITY_QCIF,
+                CamcorderProfile.QUALITY_LOW,
+            )
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                qualities.any { q ->
+                    val profiles = CamcorderProfile.getAll(camId, q)
+                    profiles != null && profiles.videoProfiles.isNotEmpty()
+                }
+            } else {
+                val intId = camId.toIntOrNull() ?: return false
+                qualities.any { q -> CamcorderProfile.hasProfile(intId, q) }
+            }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     @SuppressLint("MissingPermission")
     fun startRecording(
         hasAudioPermission: Boolean,
         onStarted: () -> Unit,
         onFinalized: (Uri?, String?) -> Unit,
     ) {
-        val capture = videoCapture ?: return
+        val capture = videoCapture ?: run {
+            onFinalized(null, "Video recording is unavailable on this camera device.")
+            return
+        }
         if (activeRecording != null) return
 
         val fileName = "FaceSwap_${

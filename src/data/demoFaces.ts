@@ -6,6 +6,7 @@ export interface DemoFaceMeta {
   styleBn: string;
   src: string;
   isUploaded?: boolean;
+  isManualPinned?: boolean;
 }
 
 export const DEMO_FACES: DemoFaceMeta[] = [
@@ -56,5 +57,13 @@ export const DEMO_FACES: DemoFaceMeta[] = [
     styleEn: 'Editorial',
     styleBn: 'এডিটোরিয়াল',
     src: '/avatars/img_char_cosmic_sage.jpg',
+  },
+  {
+    id: 'phantom_mask',
+    nameEn: 'Phantom',
+    nameBn: 'ফ্যান্টম',
+    styleEn: 'Mask',
+    styleBn: 'মাস্ক',
+    src: '/avatars/img_char_phantom_mask.jpg',
   },
 ];

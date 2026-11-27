@@ -91,8 +91,8 @@ export function detectSingleFaceResilient(
   blendshapes: Classifications | undefined;
   bounds: FaceBounds | null;
 } {
-  // 1) Fast downscaled full-frame pass (~384px long side)
-  const scale = Math.min(1, 384 / Math.max(1, fullCanvas.width, fullCanvas.height));
+  // 1) Fast lightweight downscaled full-frame pass (~320px long side)
+  const scale = Math.min(1, 320 / Math.max(1, fullCanvas.width, fullCanvas.height));
   const dw = Math.max(128, Math.round(fullCanvas.width * scale));
   const dh = Math.max(128, Math.round(fullCanvas.height * scale));
   if (detectCanvas.width !== dw || detectCanvas.height !== dh) {

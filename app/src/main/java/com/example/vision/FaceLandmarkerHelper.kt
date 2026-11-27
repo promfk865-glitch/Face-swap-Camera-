@@ -2,7 +2,9 @@ package com.example.vision
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.graphics.Matrix
+import android.os.Build
 import android.os.SystemClock
 import android.util.Log
 import androidx.camera.core.ImageProxy
@@ -12,8 +14,10 @@ import com.google.mediapipe.tasks.core.Delegate
 import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarker
 import com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarkerResult
-
-import android.graphics.Color
+import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.max
 
 data class LiveFaceTrackingResult(
     val smoothedXY: FloatArray,
@@ -21,6 +25,8 @@ data class LiveFaceTrackingResult(
     val jawOpen: Float,
     val hasFace: Boolean,
     val liveSkinRgb: FloatArray? = null,
+    val velX: Float = 0f,
+    val velY: Float = 0f,
 )
 
 class FaceLandmarkerHelper(
@@ -50,11 +56,66 @@ class FaceLandmarkerHelper(
     private var latestFrameForRoi: Bitmap? = null
     private var lastBounds: FloatArray? = null // [cx, cy, w, h]
     private var lastSeenMs: Long = 0L
+    private var prevCenterX: Float = 0f
+    private var prevCenterY: Float = 0f
+    private var prevCenterMs: Long = 0L
+    private var smoothedVelX: Float = 0f
+    private var smoothedVelY: Float = 0f
+
+    // Double buffer for thread-safe handoff to GL thread without GC churn
+    private var outBufA = FloatArray(FaceMeshTriangulation.LANDMARK_COUNT * 2)
+    private var outBufB = FloatArray(FaceMeshTriangulation.LANDMARK_COUNT * 2)
+    private var useBufA = true
+
+    private val landmarkerLock = Any()
+    private val fallbackExecutor = Executors.newSingleThreadExecutor()
+    private val liveFallbackTriggered = AtomicBoolean(false)
+
+    @Volatile
+    private var gpuDisabled: Boolean = isEmulatorDevice()
+
+    @Volatile
+    private var usingGpuImage: Boolean = false
 
     fun initialize(): Boolean {
-        val liveOk = createLiveLandmarker(Delegate.GPU) || createLiveLandmarker(Delegate.CPU)
-        val imageOk = createImageLandmarker(Delegate.GPU) || createImageLandmarker(Delegate.CPU)
+        val imageOk = if (!gpuDisabled) {
+            if (createImageLandmarker(Delegate.GPU) && verifyImageLandmarkerWorks()) {
+                true
+            } else {
+                gpuDisabled = true
+                synchronized(landmarkerLock) {
+                    runCatching { imageLandmarker?.close() }
+                    imageLandmarker = null
+                }
+                createImageLandmarker(Delegate.CPU)
+            }
+        } else {
+            createImageLandmarker(Delegate.CPU)
+        }
+
+        val liveOk = if (!gpuDisabled) {
+            createLiveLandmarker(Delegate.GPU) || run {
+                gpuDisabled = true
+                createLiveLandmarker(Delegate.CPU)
+            }
+        } else {
+            createLiveLandmarker(Delegate.CPU)
+        }
         return liveOk && imageOk
+    }
+
+    private fun verifyImageLandmarkerWorks(): Boolean {
+        val detector = synchronized(landmarkerLock) { imageLandmarker } ?: return false
+        val probe = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
+        return try {
+            detector.detect(BitmapImageBuilder(probe).build())
+            true
+        } catch (t: Throwable) {
+            Log.w(TAG, "GPU delegate failed runtime probe, switching to CPU", t)
+            false
+        } finally {
+            probe.recycle()
+        }
     }
 
     private fun createLiveLandmarker(delegate: Delegate): Boolean {
@@ -74,11 +135,26 @@ class FaceLandmarkerHelper(
                 .setOutputFaceBlendshapes(true)
                 .setResultListener { result, _ -> handleLiveStreamResult(result) }
                 .setErrorListener { err ->
-                    Log.e(TAG, "Live FaceLandmarker error (${delegate.name})", err)
+                    if (delegate == Delegate.GPU && liveFallbackTriggered.compareAndSet(false, true)) {
+                        Log.w(TAG, "Live GPU FaceLandmarker failed at runtime, falling back to CPU", err)
+                        gpuDisabled = true
+                        fallbackExecutor.execute {
+                            synchronized(landmarkerLock) {
+                                runCatching { liveLandmarker?.close() }
+                                liveLandmarker = null
+                                createLiveLandmarker(Delegate.CPU)
+                            }
+                        }
+                    } else {
+                        Log.e(TAG, "Live FaceLandmarker error (${delegate.name})", err)
+                    }
                 }
                 .build()
 
-            liveLandmarker = FaceLandmarker.createFromOptions(context, options)
+            val created = FaceLandmarker.createFromOptions(context, options)
+            synchronized(landmarkerLock) {
+                liveLandmarker = created
+            }
             true
         } catch (t: Throwable) {
             Log.w(TAG, "Failed to init LIVE_STREAM with ${delegate.name}", t)
@@ -102,7 +178,11 @@ class FaceLandmarkerHelper(
                 .setOutputFaceBlendshapes(true)
                 .build()
 
-            imageLandmarker = FaceLandmarker.createFromOptions(context, options)
+            val created = FaceLandmarker.createFromOptions(context, options)
+            synchronized(landmarkerLock) {
+                imageLandmarker = created
+                usingGpuImage = delegate == Delegate.GPU
+            }
             true
         } catch (t: Throwable) {
             Log.w(TAG, "Failed to init IMAGE with ${delegate.name}", t)
@@ -111,7 +191,7 @@ class FaceLandmarkerHelper(
     }
 
     fun detectStaticImage(bitmap: Bitmap): FloatArray? {
-        val detector = imageLandmarker ?: return null
+        val detector = synchronized(landmarkerLock) { imageLandmarker } ?: return null
         return try {
             val mpImage = BitmapImageBuilder(bitmap).build()
             val result = detector.detect(mpImage)
@@ -123,14 +203,33 @@ class FaceLandmarkerHelper(
             }
             out
         } catch (t: Throwable) {
+            if (usingGpuImage) {
+                Log.w(TAG, "Static GPU detection failed, retrying with CPU", t)
+                gpuDisabled = true
+                synchronized(landmarkerLock) {
+                    runCatching { imageLandmarker?.close() }
+                    imageLandmarker = null
+                    createImageLandmarker(Delegate.CPU)
+                }
+                val cpuDetector = synchronized(landmarkerLock) { imageLandmarker } ?: return null
+                return runCatching {
+                    val result = cpuDetector.detect(BitmapImageBuilder(bitmap).build())
+                    val landmarks = result.faceLandmarks().firstOrNull() ?: return@runCatching null
+                    FloatArray(landmarks.size * 2).also { out ->
+                        for (i in landmarks.indices) {
+                            out[i * 2] = landmarks[i].x()
+                            out[i * 2 + 1] = landmarks[i].y()
+                        }
+                    }
+                }.getOrNull()
+            }
             Log.e(TAG, "Static face detection failed", t)
             null
         }
     }
 
     fun detectLiveFrame(imageProxy: ImageProxy) {
-        val detector = liveLandmarker
-        if (detector == null) {
+        if (synchronized(landmarkerLock) { liveLandmarker } == null) {
             imageProxy.close()
             return
         }
@@ -138,9 +237,16 @@ class FaceLandmarkerHelper(
         try {
             val rawBitmap = imageProxy.toBitmap()
             val rotation = imageProxy.imageInfo.rotationDegrees
-            val uprightBitmap = if (rotation != 0) {
-                val matrix = Matrix().apply { postRotate(rotation.toFloat()) }
-                val rotated = Bitmap.createBitmap(
+            val longest = max(rawBitmap.width, rawBitmap.height)
+            val targetMaxSide = 320f
+            val scale = if (longest > targetMaxSide) targetMaxSide / longest else 1f
+
+            val uprightBitmap = if (rotation != 0 || scale < 0.99f) {
+                val matrix = Matrix().apply {
+                    if (rotation != 0) postRotate(rotation.toFloat())
+                    if (scale < 0.99f) postScale(scale, scale)
+                }
+                val transformed = Bitmap.createBitmap(
                     rawBitmap,
                     0,
                     0,
@@ -149,8 +255,8 @@ class FaceLandmarkerHelper(
                     matrix,
                     true,
                 )
-                if (rotated !== rawBitmap) rawBitmap.recycle()
-                rotated
+                if (transformed !== rawBitmap) rawBitmap.recycle()
+                transformed
             } else {
                 rawBitmap
             }
@@ -169,7 +275,9 @@ class FaceLandmarkerHelper(
             }
 
             val mpImage = BitmapImageBuilder(uprightBitmap).build()
-            detector.detectAsync(mpImage, ts)
+            synchronized(landmarkerLock) {
+                liveLandmarker?.detectAsync(mpImage, ts)
+            }
         } catch (t: Throwable) {
             Log.e(TAG, "Live frame analysis error", t)
         } finally {
@@ -209,6 +317,9 @@ class FaceLandmarkerHelper(
         cachedLiveSkinRgb = null
         if (nowMs - lastSeenMs > 300L) {
             smoother.reset()
+            smoothedVelX = 0f
+            smoothedVelY = 0f
+            prevCenterMs = 0L
         }
         onLiveResult(
             LiveFaceTrackingResult(
@@ -217,6 +328,8 @@ class FaceLandmarkerHelper(
                 jawOpen = 0f,
                 hasFace = false,
                 liveSkinRgb = null,
+                velX = 0f,
+                velY = 0f,
             ),
         )
     }
@@ -235,26 +348,56 @@ class FaceLandmarkerHelper(
             if (y < minY) minY = y
             if (y > maxY) maxY = y
         }
+        val cx = (minX + maxX) * 0.5f
+        val cy = (minY + maxY) * 0.5f
+
+        if (prevCenterMs > 0L && nowMs > prevCenterMs && nowMs - prevCenterMs < 350L) {
+            val dt = (nowMs - prevCenterMs).toFloat()
+            val vx = ((cx - prevCenterX) / dt).coerceIn(-0.0025f, 0.0025f)
+            val vy = ((cy - prevCenterY) / dt).coerceIn(-0.0025f, 0.0025f)
+            smoothedVelX = smoothedVelX * 0.45f + vx * 0.55f
+            smoothedVelY = smoothedVelY * 0.45f + vy * 0.55f
+        } else {
+            smoothedVelX = 0f
+            smoothedVelY = 0f
+        }
+        prevCenterX = cx
+        prevCenterY = cy
+        prevCenterMs = nowMs
+
         synchronized(frameLock) {
             lastBounds = floatArrayOf(
-                (minX + maxX) * 0.5f,
-                (minY + maxY) * 0.5f,
+                cx,
+                cy,
                 (maxX - minX).coerceAtLeast(0.08f),
                 (maxY - minY).coerceAtLeast(0.08f),
             )
             lastSeenMs = nowMs
         }
 
-        val smoothed = smoother.smooth(raw, count, nowMs, smoothingStrength)
+        val smoothedRef = smoother.smooth(raw, count, nowMs, smoothingStrength)
+        val needed = count * 2
+        val targetBuf = if (useBufA) {
+            if (outBufA.size != needed) outBufA = FloatArray(needed)
+            outBufA
+        } else {
+            if (outBufB.size != needed) outBufB = FloatArray(needed)
+            outBufB
+        }
+        useBufA = !useBufA
+        System.arraycopy(smoothedRef, 0, targetBuf, 0, needed)
+
         val smoothedJaw = smoother.smoothJawOpen(rawJaw, nowMs)
 
         onLiveResult(
             LiveFaceTrackingResult(
-                smoothedXY = smoothed,
+                smoothedXY = targetBuf,
                 landmarkCount = count,
                 jawOpen = smoothedJaw,
                 hasFace = true,
                 liveSkinRgb = cachedLiveSkinRgb,
+                velX = smoothedVelX,
+                velY = smoothedVelY,
             ),
         )
     }
@@ -324,14 +467,41 @@ class FaceLandmarkerHelper(
     }
 
     fun close() {
-        runCatching { liveLandmarker?.close() }
-        runCatching { imageLandmarker?.close() }
-        liveLandmarker = null
-        imageLandmarker = null
+        synchronized(landmarkerLock) {
+            runCatching { liveLandmarker?.close() }
+            runCatching { imageLandmarker?.close() }
+            liveLandmarker = null
+            imageLandmarker = null
+        }
+        runCatching { fallbackExecutor.shutdownNow() }
     }
 
     companion object {
         private const val TAG = "FaceLandmarkerHelper"
+
+        fun isEmulatorDevice(): Boolean {
+            val fp = Build.FINGERPRINT.lowercase(Locale.US)
+            val model = Build.MODEL.lowercase(Locale.US)
+            val hardware = Build.HARDWARE.lowercase(Locale.US)
+            val manufacturer = Build.MANUFACTURER.lowercase(Locale.US)
+            val product = Build.PRODUCT.lowercase(Locale.US)
+            val brand = Build.BRAND.lowercase(Locale.US)
+            val device = Build.DEVICE.lowercase(Locale.US)
+            return fp.startsWith("generic") ||
+                fp.startsWith("unknown") ||
+                fp.contains("emulator") ||
+                model.contains("google_sdk") ||
+                model.contains("emulator") ||
+                model.contains("android sdk built for") ||
+                model.contains("sdk_gphone") ||
+                hardware.contains("goldfish") ||
+                hardware.contains("ranchu") ||
+                manufacturer.contains("genymotion") ||
+                (brand.startsWith("generic") && device.startsWith("generic")) ||
+                product.contains("sdk_gphone") ||
+                product.contains("emulator") ||
+                product.contains("vbox86p")
+        }
 
         fun sampleSkinRgb(bitmap: Bitmap, uvXY: FloatArray): FloatArray {
             if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) {

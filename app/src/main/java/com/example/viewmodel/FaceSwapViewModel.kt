@@ -1,24 +1,33 @@
 package com.example.viewmodel
 
 import android.app.Application
+import android.content.ContentValues
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.R
+import com.example.audio.VoiceChangerProcessor
 import com.example.camera.CameraEngine
+import com.example.data.CustomAssetRepository
 import com.example.data.SettingsRepository
 import com.example.gl.FaceSwapSurfaceProcessor
 import com.example.model.BilingualMessage
-import com.example.model.CameraSettings
 import com.example.model.CharacterFace
 import com.example.model.FaceSource
 import com.example.model.FaceSwapUiState
+import com.example.model.ManualFacePins
+import com.example.model.MaskOverlayId
+import com.example.model.PendingPinCalibratorState
 import com.example.model.VideoResolution
 import com.example.model.VideoStudioState
+import com.example.model.VoicePresetId
+import com.example.vision.CanonicalFaceTemplate
 import com.example.vision.FaceLandmarkerHelper
 import com.example.vision.VideoFaceSwapEngine
 import kotlinx.coroutines.Dispatchers
@@ -31,11 +40,14 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileInputStream
 import kotlin.math.max
 
 class FaceSwapViewModel(application: Application) : AndroidViewModel(application) {
 
     private val settingsRepo = SettingsRepository(application)
+    private val customAssetRepo = CustomAssetRepository(application)
     val surfaceProcessor = FaceSwapSurfaceProcessor()
 
     val faceLandmarkerHelper = FaceLandmarkerHelper(
@@ -63,6 +75,7 @@ class FaceSwapViewModel(application: Application) : AndroidViewModel(application
     private var videoScanJob: Job? = null
     private var videoPlayJob: Job? = null
     private var videoPreviewJob: Job? = null
+    private var voicePreviewJob: Job? = null
 
     init {
         observeSettings()
@@ -76,7 +89,17 @@ class FaceSwapViewModel(application: Application) : AndroidViewModel(application
                 surfaceProcessor.blendOpacity = settings.blendOpacity
                 surfaceProcessor.userMirrored = settings.isMirrored
                 surfaceProcessor.isFrontCamera = settings.isFrontCamera
-                _uiState.update { it.copy(settings = settings) }
+                surfaceProcessor.setStaticMask(settings.maskOverlayId)
+                _uiState.update { state ->
+                    state.copy(
+                        settings = settings,
+                        videoStudio = if (state.videoStudio.videoUri == null) {
+                            state.videoStudio.copy(maskOverlayId = settings.maskOverlayId)
+                        } else {
+                            state.videoStudio
+                        },
+                    )
+                }
             }
         }
     }
@@ -89,10 +112,18 @@ class FaceSwapViewModel(application: Application) : AndroidViewModel(application
             CharacterFace("royal_knight", "Royal Hero", "রয়্যাল হিরো", "Fantasy", "ফ্যান্টাসি", FaceSource.BundledDrawable(R.drawable.img_char_royal_knight)),
             CharacterFace("retro_pop", "Cel Pop", "সেল পপ", "Stylized", "স্টাইল", FaceSource.BundledDrawable(R.drawable.img_char_retro_pop)),
             CharacterFace("cosmic_sage", "Cosmic Sage", "কসমিক সেজ", "Editorial", "এডিটোরিয়াল", FaceSource.BundledDrawable(R.drawable.img_char_cosmic_sage)),
+            CharacterFace("phantom_mask", "Phantom Mask", "ফ্যান্টম মাস্ক", "Mask", "মাস্ক", FaceSource.BundledDrawable(R.drawable.img_char_phantom_mask)),
         )
         _uiState.update { it.copy(faces = seedFaces) }
 
         viewModelScope.launch(Dispatchers.Default) {
+            val savedAudio = customAssetRepo.loadSavedCustomAudio()
+            if (savedAudio != null) {
+                _uiState.update {
+                    it.copy(customAudioName = savedAudio.name, customAudioPath = savedAudio.filePath)
+                }
+            }
+
             val initialized = faceLandmarkerHelper.initialize()
             if (!initialized) {
                 _uiState.update {
@@ -110,17 +141,26 @@ class FaceSwapViewModel(application: Application) : AndroidViewModel(application
             _uiState.update { it.copy(isModelReady = true) }
 
             val ctx = getApplication<Application>()
-            val loadedList = seedFaces.map { face ->
+            val loadedBundled = seedFaces.map { face ->
                 val res = (face.source as FaceSource.BundledDrawable).resId
                 val bmp = decodeScaledDrawable(ctx.resources, res, 768)
-                val uvs = bmp?.let { faceLandmarkerHelper.detectStaticImage(it) }
+                var uvs = bmp?.let { faceLandmarkerHelper.detectStaticImage(it) }
+                if (uvs != null && (face.id == "studio_dev" || face.id == "cyber_aria")) {
+                    CanonicalFaceTemplate.registerTemplate(uvs)
+                }
+                if (uvs == null && bmp != null && face.id == "phantom_mask") {
+                    uvs = CanonicalFaceTemplate.synthesizeLandmarksFromManualPins(ManualFacePins())
+                }
                 face.copy(bitmap = bmp, uvLandmarks = uvs)
             }
 
-            _uiState.update { it.copy(faces = loadedList) }
+            val persistedCustom = customAssetRepo.loadSavedFaces()
+            val allFaces = loadedBundled + persistedCustom
+
+            _uiState.update { it.copy(faces = allFaces) }
 
             val activeId = _uiState.value.selectedFaceId
-            val activeFace = loadedList.firstOrNull { it.id == activeId }
+            val activeFace = allFaces.firstOrNull { it.id == activeId } ?: allFaces.firstOrNull { it.isReady }
             if (activeFace != null && activeFace.isReady) {
                 surfaceProcessor.setCharacterFace(activeFace.bitmap, activeFace.uvLandmarks)
             }
@@ -145,12 +185,7 @@ class FaceSwapViewModel(application: Application) : AndroidViewModel(application
             val result = withContext(Dispatchers.IO) {
                 val bmp = decodeScaledUri(uri, 768) ?: return@withContext null
                 val uvs = faceLandmarkerHelper.detectStaticImage(bmp)
-                if (uvs == null) {
-                    bmp.recycle()
-                    Pair<Bitmap?, FloatArray?>(null, null)
-                } else {
-                    Pair<Bitmap?, FloatArray?>(bmp, uvs)
-                }
+                bmp to uvs
             }
 
             if (result == null) {
@@ -167,13 +202,16 @@ class FaceSwapViewModel(application: Application) : AndroidViewModel(application
             }
 
             val (bmp, uvs) = result
-            if (bmp == null || uvs == null) {
+            if (uvs == null) {
+                // Auto-open Manual Joint Pinning dialog when auto detection fails (e.g. mask/cartoon/skull)
                 _uiState.update {
                     it.copy(
                         isValidatingUpload = false,
-                        errorMessage = BilingualMessage(
-                            "No face detected in photo. Choose a clear front-facing portrait.",
-                            "ছবিতে কোনো মুখ শনাক্ত হয়নি। পরিষ্কার সামনের দিকের ছবি দিন।",
+                        pendingPinTarget = PendingPinCalibratorState(
+                            existingFaceId = null,
+                            bitmap = bmp,
+                            initialPins = ManualFacePins(),
+                            isAutoFallback = true,
                         ),
                     )
                 }
@@ -181,25 +219,141 @@ class FaceSwapViewModel(application: Application) : AndroidViewModel(application
             }
 
             val newId = "upload_${System.currentTimeMillis()}"
-            val newFace = CharacterFace(
-                id = newId,
-                nameEn = "Custom Face",
-                nameBn = "কাস্টম মুখ",
-                styleEn = "Gallery",
-                styleBn = "গ্যালারি",
-                source = FaceSource.UploadedUri(uri),
-                bitmap = bmp,
-                uvLandmarks = uvs,
-            )
+            val savedFace = withContext(Dispatchers.IO) {
+                customAssetRepo.saveCustomFace(
+                    id = newId,
+                    nameEn = "Custom Face",
+                    nameBn = "কাস্টম মুখ",
+                    bitmap = bmp,
+                    uvLandmarks = uvs,
+                    isManualPinned = false,
+                    manualPins = null,
+                )
+            }
 
             _uiState.update { state ->
+                val updatedStudio = if (state.videoStudio.videoUri != null && state.videoStudio.selectedPersonId != null) {
+                    state.videoStudio.copy(
+                        detectedPeople = state.videoStudio.detectedPeople.map { p ->
+                            if (p.id == state.videoStudio.selectedPersonId) p.copy(assignedFaceId = newId) else p
+                        },
+                    )
+                } else {
+                    state.videoStudio
+                }
                 state.copy(
-                    faces = state.faces + newFace,
+                    faces = state.faces + savedFace,
                     selectedFaceId = newId,
                     isValidatingUpload = false,
+                    videoStudio = updatedStudio,
                 )
             }
             surfaceProcessor.setCharacterFace(bmp, uvs)
+            if (_uiState.value.videoStudio.videoUri != null) {
+                refreshVideoPreviewFrame()
+            }
+        }
+    }
+
+    fun openPinCalibratorForFace(faceId: String) {
+        val face = _uiState.value.faces.firstOrNull { it.id == faceId } ?: return
+        val bmp = face.bitmap ?: return
+        _uiState.update {
+            it.copy(
+                pendingPinTarget = PendingPinCalibratorState(
+                    existingFaceId = face.id,
+                    bitmap = bmp,
+                    initialPins = face.manualPins ?: ManualFacePins(),
+                    isAutoFallback = false,
+                ),
+            )
+        }
+    }
+
+    fun confirmManualPinCalibration(pins: ManualFacePins) {
+        val pending = _uiState.value.pendingPinTarget ?: return
+        viewModelScope.launch {
+            val synthesizedUvs = CanonicalFaceTemplate.synthesizeLandmarksFromManualPins(pins)
+            val existingId = pending.existingFaceId
+            val targetId = existingId ?: "upload_${System.currentTimeMillis()}"
+            val savedFace = withContext(Dispatchers.IO) {
+                val existing = _uiState.value.faces.firstOrNull { it.id == targetId }
+                customAssetRepo.saveCustomFace(
+                    id = targetId,
+                    nameEn = existing?.nameEn ?: "Pinned Face",
+                    nameBn = existing?.nameBn ?: "পিন করা মুখ",
+                    bitmap = pending.bitmap,
+                    uvLandmarks = synthesizedUvs,
+                    isManualPinned = true,
+                    manualPins = pins,
+                )
+            }
+
+            _uiState.update { state ->
+                val existsInList = state.faces.any { it.id == targetId }
+                val updatedFaces = if (existsInList) {
+                    state.faces.map { if (it.id == targetId) savedFace else it }
+                } else {
+                    state.faces + savedFace
+                }
+                val updatedStudio = if (state.videoStudio.videoUri != null && state.videoStudio.selectedPersonId != null) {
+                    state.videoStudio.copy(
+                        detectedPeople = state.videoStudio.detectedPeople.map { p ->
+                            if (p.id == state.videoStudio.selectedPersonId) p.copy(assignedFaceId = targetId) else p
+                        },
+                    )
+                } else {
+                    state.videoStudio
+                }
+                state.copy(
+                    faces = updatedFaces,
+                    selectedFaceId = targetId,
+                    pendingPinTarget = null,
+                    videoStudio = updatedStudio,
+                )
+            }
+            surfaceProcessor.setCharacterFace(pending.bitmap, synthesizedUvs)
+            if (_uiState.value.videoStudio.videoUri != null) {
+                refreshVideoPreviewFrame()
+            }
+        }
+    }
+
+    fun cancelManualPinCalibration() {
+        val pending = _uiState.value.pendingPinTarget
+        if (pending != null && pending.existingFaceId == null) {
+            pending.bitmap.recycle()
+        }
+        _uiState.update { it.copy(pendingPinTarget = null) }
+    }
+
+    fun deleteCustomFace(faceId: String) {
+        val face = _uiState.value.faces.firstOrNull { it.id == faceId && it.isCustom } ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            customAssetRepo.deleteCustomFace(faceId)
+        }
+        val remaining = _uiState.value.faces.filterNot { it.id == faceId }
+        val nextSelected = if (_uiState.value.selectedFaceId == faceId) {
+            remaining.firstOrNull { it.isReady }?.id
+        } else {
+            _uiState.value.selectedFaceId
+        }
+        _uiState.update { state ->
+            state.copy(
+                faces = remaining,
+                selectedFaceId = nextSelected,
+                videoStudio = state.videoStudio.copy(
+                    detectedPeople = state.videoStudio.detectedPeople.map { p ->
+                        if (p.assignedFaceId == faceId) p.copy(assignedFaceId = null) else p
+                    },
+                ),
+            )
+        }
+        val activeFace = remaining.firstOrNull { it.id == nextSelected }
+        surfaceProcessor.setCharacterFace(activeFace?.bitmap, activeFace?.uvLandmarks)
+        face.bitmap?.recycle()
+        if (_uiState.value.videoStudio.videoUri != null) {
+            refreshVideoPreviewFrame()
         }
     }
 
@@ -227,18 +381,133 @@ class FaceSwapViewModel(application: Application) : AndroidViewModel(application
             },
             onFinalized = { uri, err ->
                 timerJob?.cancel()
+                val curState = _uiState.value
+                val needsVoiceRemux = VoiceChangerProcessor.needsAudioProcessing(
+                    preset = curState.settings.voicePreset,
+                    customAudioPath = curState.customAudioPath,
+                    dubCustomAudio = curState.settings.dubCustomAudio,
+                )
+
+                if (uri == null || !needsVoiceRemux) {
+                    _uiState.update { state ->
+                        state.copy(
+                            isRecording = false,
+                            recordingDurationMs = 0L,
+                            lastSavedVideoUri = uri,
+                            errorMessage = err?.let {
+                                BilingualMessage(it, "ভিডিও সংরক্ষণে সমস্যা হয়েছে।")
+                            },
+                        )
+                    }
+                    return@startRecording
+                }
+
                 _uiState.update { state ->
                     state.copy(
                         isRecording = false,
                         recordingDurationMs = 0L,
-                        lastSavedVideoUri = uri,
-                        errorMessage = err?.let {
-                            BilingualMessage(it, "ভিডিও সংরক্ষণে সমস্যা হয়েছে।")
-                        },
+                        isApplyingVoice = true,
                     )
+                }
+
+                viewModelScope.launch(Dispatchers.IO) {
+                    val ctx = getApplication<Application>()
+                    val tempOut = File(ctx.cacheDir, "faceswap_voice_${System.currentTimeMillis()}.mp4")
+                    val remuxOk = VoiceChangerProcessor.remuxMp4WithVoiceEffect(
+                        context = ctx,
+                        sourceMp4Uri = uri,
+                        preset = curState.settings.voicePreset,
+                        customAudioPath = curState.customAudioPath,
+                        dubCustomAudio = curState.settings.dubCustomAudio,
+                        outputTempMp4 = tempOut,
+                    )
+                    val finalUri = if (remuxOk && tempOut.exists()) {
+                        val saved = saveFileToMoviesMediaStore(tempOut)
+                        if (saved != null) {
+                            runCatching { ctx.contentResolver.delete(uri, null, null) }
+                            saved
+                        } else {
+                            uri
+                        }
+                    } else {
+                        uri
+                    }
+                    runCatching { if (tempOut.exists()) tempOut.delete() }
+                    _uiState.update { state ->
+                        state.copy(
+                            isApplyingVoice = false,
+                            lastSavedVideoUri = finalUri,
+                        )
+                    }
                 }
             },
         )
+    }
+
+    fun selectMaskOverlay(maskId: MaskOverlayId) {
+        viewModelScope.launch { settingsRepo.setMaskOverlayId(maskId) }
+        surfaceProcessor.setStaticMask(maskId)
+        _uiState.update { s ->
+            s.copy(videoStudio = s.videoStudio.copy(maskOverlayId = maskId))
+        }
+        if (_uiState.value.videoStudio.videoUri != null) {
+            refreshVideoPreviewFrame()
+        }
+    }
+
+    fun toggleMaskStrip() {
+        _uiState.update { it.copy(showMaskStrip = !it.showMaskStrip) }
+    }
+
+    fun setShowVoiceSheet(show: Boolean) {
+        _uiState.update { it.copy(showVoiceSheet = show) }
+    }
+
+    fun selectVoicePreset(preset: VoicePresetId) {
+        viewModelScope.launch { settingsRepo.setVoicePreset(preset) }
+    }
+
+    fun setDubCustomAudio(dub: Boolean) {
+        viewModelScope.launch { settingsRepo.setDubCustomAudio(dub) }
+    }
+
+    fun uploadCustomAudio(uri: Uri) {
+        viewModelScope.launch {
+            val saved = withContext(Dispatchers.IO) {
+                customAssetRepo.saveCustomAudioFromUri(uri)
+            }
+            if (saved == null) {
+                reportError("Unable to load custom audio file.", "কাস্টম অডিও ফাইল পড়া যায়নি।")
+                return@launch
+            }
+            _uiState.update {
+                it.copy(customAudioName = saved.name, customAudioPath = saved.filePath)
+            }
+            settingsRepo.setVoicePreset(VoicePresetId.CUSTOM)
+        }
+    }
+
+    fun clearCustomAudio() {
+        viewModelScope.launch(Dispatchers.IO) {
+            customAssetRepo.clearCustomAudio()
+        }
+        _uiState.update { it.copy(customAudioName = null, customAudioPath = null) }
+        if (_uiState.value.settings.voicePreset == VoicePresetId.CUSTOM) {
+            selectVoicePreset(VoicePresetId.ORIGINAL)
+        }
+    }
+
+    fun playVoicePreview() {
+        voicePreviewJob?.cancel()
+        val state = _uiState.value
+        voicePreviewJob = viewModelScope.launch(Dispatchers.IO) {
+            VoiceChangerProcessor.playVoicePreview(
+                context = getApplication(),
+                preset = state.settings.voicePreset,
+                customAudioPath = state.customAudioPath,
+                dubCustomAudio = state.settings.dubCustomAudio,
+            )
+        }
     }
 
     fun flipCamera() {
@@ -285,11 +554,13 @@ class FaceSwapViewModel(application: Application) : AndroidViewModel(application
     fun openVideoForSwap(uri: Uri) {
         videoScanJob?.cancel()
         videoPlayJob?.cancel()
+        val currentMask = _uiState.value.settings.maskOverlayId
         _uiState.update {
             it.copy(
                 errorMessage = null,
                 videoStudio = VideoStudioState(
                     videoUri = uri,
+                    maskOverlayId = currentMask,
                     isScanning = true,
                     scanProgress = 0,
                 ),
@@ -307,6 +578,7 @@ class FaceSwapViewModel(application: Application) : AndroidViewModel(application
                 people = people,
                 facesById = _uiState.value.faces.associateBy { it.id },
                 opacity = _uiState.value.settings.blendOpacity,
+                maskId = _uiState.value.videoStudio.maskOverlayId,
             )
             _uiState.update { state ->
                 state.copy(
@@ -377,6 +649,7 @@ class FaceSwapViewModel(application: Application) : AndroidViewModel(application
                     people = curState.videoStudio.detectedPeople,
                     facesById = curState.faces.associateBy { it.id },
                     opacity = curState.settings.blendOpacity,
+                    maskId = curState.videoStudio.maskOverlayId,
                 )
                 _uiState.update { s ->
                     s.copy(
@@ -386,12 +659,12 @@ class FaceSwapViewModel(application: Application) : AndroidViewModel(application
                         ),
                     )
                 }
-                pos += 140L
+                pos += 95L
                 if (pos >= dur) {
                     _uiState.update { s -> s.copy(videoStudio = s.videoStudio.copy(isPlayingPreview = false, previewPositionMs = 0L)) }
                     break
                 }
-                delay(120L)
+                delay(40L)
             }
         }
     }
@@ -408,6 +681,7 @@ class FaceSwapViewModel(application: Application) : AndroidViewModel(application
                 people = state.videoStudio.detectedPeople,
                 facesById = state.faces.associateBy { it.id },
                 opacity = state.settings.blendOpacity,
+                maskId = state.videoStudio.maskOverlayId,
             )
             if (bmp != null) {
                 _uiState.update { s ->
@@ -438,6 +712,10 @@ class FaceSwapViewModel(application: Application) : AndroidViewModel(application
                 facesById = state.faces.associateBy { it.id },
                 opacity = state.settings.blendOpacity,
                 smoothingStrength = state.settings.smoothingStrength,
+                maskId = state.videoStudio.maskOverlayId,
+                voicePreset = state.settings.voicePreset,
+                customAudioPath = state.customAudioPath,
+                dubCustomAudio = state.settings.dubCustomAudio,
                 onProgress = { pct ->
                     _uiState.update { s ->
                         s.copy(videoStudio = s.videoStudio.copy(exportProgress = pct))
@@ -465,7 +743,26 @@ class FaceSwapViewModel(application: Application) : AndroidViewModel(application
         videoScanJob?.cancel()
         videoPlayJob?.cancel()
         videoPreviewJob?.cancel()
-        _uiState.update { s -> s.copy(videoStudio = VideoStudioState()) }
+        _uiState.update { s -> s.copy(videoStudio = VideoStudioState(maskOverlayId = s.settings.maskOverlayId)) }
+    }
+
+    private fun saveFileToMoviesMediaStore(tempFile: File): Uri? {
+        val fileName = "FaceSwap_${System.currentTimeMillis()}.mp4"
+        val resolver = getApplication<Application>().contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+            put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/FaceSwapCam")
+            }
+        }
+        val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: return null
+        resolver.openOutputStream(uri)?.use { out ->
+            FileInputStream(tempFile).use { input ->
+                input.copyTo(out)
+            }
+        }
+        return uri
     }
 
     private fun decodeScaledDrawable(
@@ -523,6 +820,7 @@ class FaceSwapViewModel(application: Application) : AndroidViewModel(application
         videoScanJob?.cancel()
         videoPlayJob?.cancel()
         videoPreviewJob?.cancel()
+        voicePreviewJob?.cancel()
         cameraEngine.release()
         faceLandmarkerHelper.close()
         videoSwapEngine.close()

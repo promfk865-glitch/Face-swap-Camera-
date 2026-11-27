@@ -21,17 +21,71 @@ enum class VideoResolution(
         }
 }
 
+enum class MaskOverlayId(
+    val id: String,
+    val nameEn: String,
+    val nameBn: String,
+    val badge: String,
+) {
+    NONE("none", "No Mask", "মাস্ক নেই", "🚫"),
+    SUNGLASSES("sunglasses", "Shades", "সানগ্লাস", "🕶️"),
+    CROWN("crown", "Crown", "মুকুট", "👑"),
+    VISOR("visor", "Visor", "ভাইজর", "🥽"),
+    CAT_EARS("cat_ears", "Cat Ears", "বিড়াল কান", "🐱"),
+    PHANTOM_MASK("phantom_mask", "Masquerade", "ফ্যান্টম মাস্ক", "🎭");
+
+    companion object {
+        fun fromId(id: String?): MaskOverlayId =
+            entries.firstOrNull { it.id == id } ?: NONE
+    }
+}
+
+enum class VoicePresetId(
+    val id: String,
+    val nameEn: String,
+    val nameBn: String,
+    val badge: String,
+) {
+    ORIGINAL("original", "Original", "আসল কণ্ঠ", "🎙️"),
+    MONSTER("monster", "Deep Bass", "গম্ভীর", "👹"),
+    CHIPMUNK("chipmunk", "Chipmunk", "চিকন কণ্ঠ", "🐿️"),
+    ROBOT("robot", "Robot", "রোবট", "🤖"),
+    GHOST("ghost", "Ghost Echo", "ভূতের ইকো", "👻"),
+    RADIO("radio", "Studio Radio", "স্টুডিও", "📻"),
+    CUSTOM("custom", "Custom Audio", "কাস্টম অডিও", "🎵");
+
+    companion object {
+        fun fromId(id: String?): VoicePresetId =
+            entries.firstOrNull { it.id == id } ?: ORIGINAL
+    }
+}
+
+data class ManualFacePins(
+    val leftEyeX: Float = 0.36f,
+    val leftEyeY: Float = 0.42f,
+    val rightEyeX: Float = 0.64f,
+    val rightEyeY: Float = 0.42f,
+    val noseX: Float = 0.50f,
+    val noseY: Float = 0.56f,
+    val mouthX: Float = 0.50f,
+    val mouthY: Float = 0.72f,
+)
+
 data class CameraSettings(
     val isFrontCamera: Boolean = true,
     val smoothingStrength: Float = 0.65f,
     val blendOpacity: Float = 0.92f,
     val resolution: VideoResolution = VideoResolution.HD_720P,
     val isMirrored: Boolean = true,
+    val maskOverlayId: MaskOverlayId = MaskOverlayId.NONE,
+    val voicePreset: VoicePresetId = VoicePresetId.ORIGINAL,
+    val dubCustomAudio: Boolean = true,
 )
 
 sealed interface FaceSource {
     data class BundledDrawable(@DrawableRes val resId: Int) : FaceSource
     data class UploadedUri(val uri: Uri) : FaceSource
+    data class SavedFile(val filePath: String) : FaceSource
 }
 
 data class CharacterFace(
@@ -43,9 +97,19 @@ data class CharacterFace(
     val source: FaceSource,
     val bitmap: Bitmap? = null,
     val uvLandmarks: FloatArray? = null,
+    val isCustom: Boolean = false,
+    val isManualPinned: Boolean = false,
+    val manualPins: ManualFacePins? = null,
 ) {
     val isReady: Boolean get() = bitmap != null && uvLandmarks != null
 }
+
+data class PendingPinCalibratorState(
+    val existingFaceId: String?,
+    val bitmap: Bitmap,
+    val initialPins: ManualFacePins,
+    val isAutoFallback: Boolean,
+)
 
 data class BilingualMessage(
     val en: String,
@@ -82,6 +146,7 @@ data class VideoStudioState(
     val previewBitmap: Bitmap? = null,
     val detectedPeople: List<DetectedVideoPerson> = emptyList(),
     val selectedPersonId: String? = null,
+    val maskOverlayId: MaskOverlayId = MaskOverlayId.NONE,
     val isScanning: Boolean = false,
     val scanProgress: Int = 0,
     val isPlayingPreview: Boolean = false,
@@ -96,11 +161,17 @@ data class FaceSwapUiState(
     val isFaceTracking: Boolean = false,
     val isModelReady: Boolean = false,
     val isRecording: Boolean = false,
+    val isApplyingVoice: Boolean = false,
     val recordingDurationMs: Long = 0L,
     val isValidatingUpload: Boolean = false,
     val errorMessage: BilingualMessage? = null,
     val lastSavedVideoUri: Uri? = null,
     val showSettings: Boolean = false,
     val showGuide: Boolean = false,
+    val showVoiceSheet: Boolean = false,
+    val showMaskStrip: Boolean = false,
+    val customAudioName: String? = null,
+    val customAudioPath: String? = null,
+    val pendingPinTarget: PendingPinCalibratorState? = null,
     val videoStudio: VideoStudioState = VideoStudioState(),
 )

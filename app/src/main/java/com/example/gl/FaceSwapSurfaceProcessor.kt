@@ -19,14 +19,20 @@ import androidx.camera.core.CameraEffect
 import androidx.camera.core.SurfaceOutput
 import androidx.camera.core.SurfaceProcessor
 import androidx.camera.core.SurfaceRequest
+import com.example.model.MaskOverlayId
 import com.example.vision.FaceLandmarkerHelper
 import com.example.vision.FaceMeshTriangulation
 import com.example.vision.LiveFaceTrackingResult
+import com.example.vision.OverlayMaskAssets
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.nio.ShortBuffer
 import java.util.concurrent.Executor
+import kotlin.math.abs
+import kotlin.math.exp
+import kotlin.math.hypot
+import kotlin.math.max
 
 class FaceSwapSurfaceProcessor : SurfaceProcessor {
 
@@ -41,9 +47,12 @@ class FaceSwapSurfaceProcessor : SurfaceProcessor {
 
     private var oesTexId: Int = 0
     private var faceTexId: Int = 0
+    private var maskTexId: Int = 0
     private var hasFaceTexture: Boolean = false
+    private var activeMaskId: MaskOverlayId = MaskOverlayId.NONE
 
     private var camProgram: Int = 0
+    private var overlayProgram: Int = 0
     private var mouthProgram: Int = 0
     private var meshProgram: Int = 0
 
@@ -71,9 +80,27 @@ class FaceSwapSurfaceProcessor : SurfaceProcessor {
     private var dynamicAlphasArray: FloatArray? = null
     private var lastValidTracking: LiveFaceTrackingResult? = null
     private var lastFaceUptimeMs: Long = 0L
+
+    // Reusable buffers to avoid per-frame allocations in GL render pass
+    private var reusableNdcPos: FloatArray = FloatArray(FaceMeshTriangulation.LANDMARK_COUNT * 2)
+    private var reusablePredictedXY: FloatArray = FloatArray(FaceMeshTriangulation.LANDMARK_COUNT * 2)
+    private var reusableMouthPos: FloatArray = FloatArray((FaceMeshTriangulation.innerLipRing.size + 2) * 2)
+    private var reusableMouthEdge: FloatArray = FloatArray(FaceMeshTriangulation.innerLipRing.size + 2)
+    private val reusableMaskPos: FloatArray = FloatArray(8)
+
     private var posBuffer: FloatBuffer? = null
     private var mouthPosBuffer: FloatBuffer? = null
     private var mouthEdgeBuffer: FloatBuffer? = null
+    private var maskPosBuffer: FloatBuffer? = null
+    private val maskUvBuffer: FloatBuffer = createFloatBuffer(
+        floatArrayOf(
+            0f, 1f,
+            1f, 1f,
+            0f, 0f,
+            1f, 0f,
+        ),
+    )
+
     private var faceAvgRgb = floatArrayOf(0.5f, 0.45f, 0.42f)
     private val smoothedGain = floatArrayOf(1.0f, 1.0f, 1.0f)
 
@@ -109,6 +136,16 @@ class FaceSwapSurfaceProcessor : SurfaceProcessor {
 
     fun updateLiveTracking(result: LiveFaceTrackingResult) {
         latestTracking = result
+    }
+
+    fun setStaticMask(maskId: MaskOverlayId) {
+        glHandler.post {
+            activeMaskId = maskId
+            if (!glInitialized || maskId == MaskOverlayId.NONE) return@post
+            val bmp = OverlayMaskAssets.getMaskBitmap(maskId) ?: return@post
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTexId)
+            GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bmp, 0)
+        }
     }
 
     fun setCharacterFace(bitmap: Bitmap?, uvLandmarks: FloatArray?) {
@@ -223,10 +260,11 @@ class FaceSwapSurfaceProcessor : SurfaceProcessor {
         )
         EGL14.eglMakeCurrent(eglDisplay, dummySurface, dummySurface, eglContext)
 
-        val textures = IntArray(2)
-        GLES20.glGenTextures(2, textures, 0)
+        val textures = IntArray(3)
+        GLES20.glGenTextures(3, textures, 0)
         oesTexId = textures[0]
         faceTexId = textures[1]
+        maskTexId = textures[2]
 
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
@@ -234,13 +272,16 @@ class FaceSwapSurfaceProcessor : SurfaceProcessor {
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
 
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, faceTexId)
-        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
-        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
-        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
-        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        for (texId in intArrayOf(faceTexId, maskTexId)) {
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texId)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        }
 
         camProgram = createProgram(CAM_VERTEX_SHADER, CAM_FRAGMENT_SHADER)
+        overlayProgram = createProgram(OVERLAY_VERTEX_SHADER, OVERLAY_FRAGMENT_SHADER)
         mouthProgram = createProgram(MOUTH_VERTEX_SHADER, MOUTH_FRAGMENT_SHADER)
         meshProgram = createProgram(MESH_VERTEX_SHADER, MESH_FRAGMENT_SHADER)
 
@@ -272,17 +313,40 @@ class FaceSwapSurfaceProcessor : SurfaceProcessor {
         val mirrored = userMirrored
         val nowMs = android.os.SystemClock.uptimeMillis()
 
-        var activeTracking: LiveFaceTrackingResult? = null
+        var activeXY: FloatArray? = null
+        var activeCount = 0
+        var activeJaw = 0f
+        var activeSkinRgb: FloatArray? = null
         var activeOpacity = opacity
+
         if (tracking != null && tracking.hasFace && tracking.landmarkCount > 0) {
             lastValidTracking = tracking
             lastFaceUptimeMs = nowMs
-            activeTracking = tracking
+            activeXY = tracking.smoothedXY
+            activeCount = tracking.landmarkCount
+            activeJaw = tracking.jawOpen
+            activeSkinRgb = tracking.liveSkinRgb
         } else if (lastValidTracking != null) {
+            val held = lastValidTracking!!
             val elapsed = nowMs - lastFaceUptimeMs
-            if (elapsed <= 240L) {
-                activeTracking = lastValidTracking
-                activeOpacity = opacity * (1f - elapsed / 240f).coerceIn(0f, 1f)
+            if (elapsed <= 280L) {
+                // Velocity-extrapolated momentum hold so running/fast motion stays locked
+                val needed = held.landmarkCount * 2
+                if (reusablePredictedXY.size < needed) {
+                    reusablePredictedXY = FloatArray(needed)
+                }
+                val decayDt = elapsed.toFloat() * exp(-elapsed * 0.005f)
+                val shiftX = held.velX * decayDt
+                val shiftY = held.velY * decayDt
+                for (i in 0 until held.landmarkCount) {
+                    reusablePredictedXY[i * 2] = (held.smoothedXY[i * 2] + shiftX).coerceIn(0f, 1f)
+                    reusablePredictedXY[i * 2 + 1] = (held.smoothedXY[i * 2 + 1] + shiftY).coerceIn(0f, 1f)
+                }
+                activeXY = reusablePredictedXY
+                activeCount = held.landmarkCount
+                activeJaw = held.jawOpen
+                activeSkinRgb = held.liveSkinRgb
+                activeOpacity = opacity * (1f - elapsed / 280f).coerceIn(0f, 1f)
             } else {
                 lastValidTracking = null
             }
@@ -303,20 +367,33 @@ class FaceSwapSurfaceProcessor : SurfaceProcessor {
 
             drawCameraPass(updatedMatrix, flipCameraH)
 
-            if (hasFaceTexture && activeTracking != null && activeOpacity > 0.01f) {
+            if (activeXY != null && activeCount > 0 && activeOpacity > 0.01f) {
                 GLES20.glEnable(GLES20.GL_BLEND)
                 GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
 
-                if (activeTracking.jawOpen > 0.06f) {
-                    drawMouthInterior(activeTracking.smoothedXY, activeTracking.jawOpen, mirrored, activeOpacity)
+                if (hasFaceTexture) {
+                    if (activeJaw > 0.06f) {
+                        drawMouthInterior(activeXY, activeJaw, mirrored, activeOpacity)
+                    }
+                    drawFaceMesh(
+                        smoothedXY = activeXY,
+                        landmarkCount = activeCount,
+                        mirrored = mirrored,
+                        opacity = activeOpacity,
+                        liveSkinRgb = activeSkinRgb,
+                    )
                 }
-                drawFaceMesh(
-                    smoothedXY = activeTracking.smoothedXY,
-                    landmarkCount = activeTracking.landmarkCount,
-                    mirrored = mirrored,
-                    opacity = activeOpacity,
-                    liveSkinRgb = activeTracking.liveSkinRgb,
-                )
+
+                if (activeMaskId != MaskOverlayId.NONE) {
+                    drawStatic2dMask(
+                        smoothedXY = activeXY,
+                        landmarkCount = activeCount,
+                        viewW = size.width.toFloat(),
+                        viewH = size.height.toFloat(),
+                        mirrored = mirrored,
+                        opacity = if (hasFaceTexture) activeOpacity else 1f,
+                    )
+                }
 
                 GLES20.glDisable(GLES20.GL_BLEND)
             }
@@ -375,8 +452,14 @@ class FaceSwapSurfaceProcessor : SurfaceProcessor {
         cy /= ring.size
 
         val fanVertexCount = ring.size + 2
-        val posArray = FloatArray(fanVertexCount * 2)
-        val edgeArray = FloatArray(fanVertexCount)
+        if (reusableMouthPos.size < fanVertexCount * 2) {
+            reusableMouthPos = FloatArray(fanVertexCount * 2)
+        }
+        if (reusableMouthEdge.size < fanVertexCount) {
+            reusableMouthEdge = FloatArray(fanVertexCount)
+        }
+        val posArray = reusableMouthPos
+        val edgeArray = reusableMouthEdge
 
         posArray[0] = cx
         posArray[1] = cy
@@ -391,8 +474,8 @@ class FaceSwapSurfaceProcessor : SurfaceProcessor {
             edgeArray[i + 1] = 1f
         }
 
-        mouthPosBuffer = updateFloatBuffer(mouthPosBuffer, posArray)
-        mouthEdgeBuffer = updateFloatBuffer(mouthEdgeBuffer, edgeArray)
+        mouthPosBuffer = updateFloatBuffer(mouthPosBuffer, posArray, fanVertexCount * 2)
+        mouthEdgeBuffer = updateFloatBuffer(mouthEdgeBuffer, edgeArray, fanVertexCount)
 
         GLES20.glUseProgram(mouthProgram)
         val posLoc = GLES20.glGetAttribLocation(mouthProgram, "aPos")
@@ -433,16 +516,19 @@ class FaceSwapSurfaceProcessor : SurfaceProcessor {
             }
         }
 
-        val ndcPos = FloatArray(landmarkCount * 2)
+        val needed = landmarkCount * 2
+        if (reusableNdcPos.size < needed) {
+            reusableNdcPos = FloatArray(needed)
+        }
+        val ndcPos = reusableNdcPos
         for (i in 0 until landmarkCount) {
             val nx = if (mirrored) 1f - smoothedXY[i * 2] else smoothedXY[i * 2]
             val ny = smoothedXY[i * 2 + 1]
             ndcPos[i * 2] = nx * 2f - 1f
             ndcPos[i * 2 + 1] = 1f - ny * 2f
         }
-        posBuffer = updateFloatBuffer(posBuffer, ndcPos)
+        posBuffer = updateFloatBuffer(posBuffer, ndcPos, needed)
 
-        // Side-turn occlusion fade so steep 45-80 deg yaw wraps smoothly behind the nose
         val base = baseAlphasArray
         if (base != null && base.size >= landmarkCount) {
             val outAlphas = dynamicAlphasArray?.takeIf { it.size >= landmarkCount }
@@ -450,10 +536,10 @@ class FaceSwapSurfaceProcessor : SurfaceProcessor {
             val noseX = if (landmarkCount > 4) smoothedXY[4 * 2] else 0.5f
             val leftEdgeX = if (landmarkCount > 234) smoothedXY[234 * 2] else 0.3f
             val rightEdgeX = if (landmarkCount > 454) smoothedXY[454 * 2] else 0.7f
-            val span = maxOf(0.04f, kotlin.math.abs(rightEdgeX - leftEdgeX))
+            val span = maxOf(0.04f, abs(rightEdgeX - leftEdgeX))
             val midX = (leftEdgeX + rightEdgeX) * 0.5f
             val yaw = (((noseX - midX) / (span * 0.5f)) * 1.4f).coerceIn(-1f, 1f)
-            val absYaw = kotlin.math.abs(yaw)
+            val absYaw = abs(yaw)
             if (absYaw < 0.35f) {
                 System.arraycopy(base, 0, outAlphas, 0, landmarkCount)
             } else {
@@ -463,13 +549,13 @@ class FaceSwapSurfaceProcessor : SurfaceProcessor {
                     val dxNorm = (smoothedXY[i * 2] - noseX) / (span * 0.5f)
                     val onHiddenSide = if (yaw < 0f) dxNorm > 0.12f else dxNorm < -0.12f
                     if (onHiddenSide) {
-                        val edgeFrac = ((kotlin.math.abs(dxNorm) - 0.12f) / 0.55f).coerceIn(0f, 1f)
+                        val edgeFrac = ((abs(dxNorm) - 0.12f) / 0.55f).coerceIn(0f, 1f)
                         a *= 1f - sideFadeStrength * edgeFrac * 0.85f
                     }
                     outAlphas[i] = a
                 }
             }
-            alphaBuffer = updateFloatBuffer(alphaBuffer, outAlphas)
+            alphaBuffer = updateFloatBuffer(alphaBuffer, outAlphas, landmarkCount)
         }
         val activeAlphaBuf = alphaBuffer ?: alphaBuf
 
@@ -502,6 +588,74 @@ class FaceSwapSurfaceProcessor : SurfaceProcessor {
         GLES20.glDisableVertexAttribArray(posLoc)
         GLES20.glDisableVertexAttribArray(uvLoc)
         GLES20.glDisableVertexAttribArray(alphaLoc)
+    }
+
+    private fun drawStatic2dMask(
+        smoothedXY: FloatArray,
+        landmarkCount: Int,
+        viewW: Float,
+        viewH: Float,
+        mirrored: Boolean,
+        opacity: Float,
+    ) {
+        if (landmarkCount < 363 || viewW <= 1f || viewH <= 1f) return
+        fun mapX(nx: Float) = (if (mirrored) 1f - nx else nx) * viewW
+        fun mapY(ny: Float) = ny * viewH
+
+        val p1x = (mapX(smoothedXY[33 * 2]) + mapX(smoothedXY[133 * 2])) * 0.5f
+        val p1y = (mapY(smoothedXY[33 * 2 + 1]) + mapY(smoothedXY[133 * 2 + 1])) * 0.5f
+        val p2x = (mapX(smoothedXY[362 * 2]) + mapX(smoothedXY[263 * 2])) * 0.5f
+        val p2y = (mapY(smoothedXY[362 * 2 + 1]) + mapY(smoothedXY[263 * 2 + 1])) * 0.5f
+
+        val eLx = if (p1x <= p2x) p1x else p2x
+        val eLy = if (p1x <= p2x) p1y else p2y
+        val eRx = if (p1x <= p2x) p2x else p1x
+        val eRy = if (p1x <= p2x) p2y else p1y
+
+        val vx = eRx - eLx
+        val vy = eRy - eLy
+        val eyeDistPx = max(12f, hypot(vx, vy))
+        val ux = vx / eyeDistPx
+        val uy = vy / eyeDistPx
+        val dx = -uy
+        val dy = ux
+
+        val midX = (eLx + eRx) * 0.5f
+        val midY = (eLy + eRy) * 0.5f
+        val quadSize = eyeDistPx / 0.32f
+
+        val suCorners = floatArrayOf(-0.5f, 0.5f, -0.5f, 0.5f)
+        val svCorners = floatArrayOf(0.5f, 0.5f, -0.5f, -0.5f)
+        for (i in 0 until 4) {
+            val su = suCorners[i]
+            val dv = svCorners[i] - 0.06f
+            val px = midX + (su * ux + dv * dx) * quadSize
+            val py = midY + (su * uy + dv * dy) * quadSize
+            reusableMaskPos[i * 2] = (px / viewW) * 2f - 1f
+            reusableMaskPos[i * 2 + 1] = 1f - (py / viewH) * 2f
+        }
+        maskPosBuffer = updateFloatBuffer(maskPosBuffer, reusableMaskPos, 8)
+
+        GLES20.glUseProgram(overlayProgram)
+        val posLoc = GLES20.glGetAttribLocation(overlayProgram, "aPos")
+        val uvLoc = GLES20.glGetAttribLocation(overlayProgram, "aUv")
+        val texLoc = GLES20.glGetUniformLocation(overlayProgram, "uOverlayTex")
+        val alphaLoc = GLES20.glGetUniformLocation(overlayProgram, "uAlpha")
+
+        GLES20.glEnableVertexAttribArray(posLoc)
+        GLES20.glVertexAttribPointer(posLoc, 2, GLES20.GL_FLOAT, false, 0, maskPosBuffer)
+
+        GLES20.glEnableVertexAttribArray(uvLoc)
+        GLES20.glVertexAttribPointer(uvLoc, 2, GLES20.GL_FLOAT, false, 0, maskUvBuffer)
+
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE2)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTexId)
+        GLES20.glUniform1i(texLoc, 2)
+        GLES20.glUniform1f(alphaLoc, opacity)
+
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        GLES20.glDisableVertexAttribArray(posLoc)
+        GLES20.glDisableVertexAttribArray(uvLoc)
     }
 
     fun release() {
@@ -540,16 +694,16 @@ class FaceSwapSurfaceProcessor : SurfaceProcessor {
             }
     }
 
-    private fun updateFloatBuffer(existing: FloatBuffer?, data: FloatArray): FloatBuffer {
-        val buf = if (existing != null && existing.capacity() >= data.size) {
+    private fun updateFloatBuffer(existing: FloatBuffer?, data: FloatArray, length: Int = data.size): FloatBuffer {
+        val buf = if (existing != null && existing.capacity() >= length) {
             existing
         } else {
-            ByteBuffer.allocateDirect(data.size * 4)
+            ByteBuffer.allocateDirect(length * 4)
                 .order(ByteOrder.nativeOrder())
                 .asFloatBuffer()
         }
         buf.clear()
-        buf.put(data)
+        buf.put(data, 0, length)
         buf.position(0)
         return buf
     }
@@ -593,6 +747,27 @@ class FaceSwapSurfaceProcessor : SurfaceProcessor {
             varying vec2 vUv;
             void main() {
                 gl_FragColor = texture2D(uCamTex, vUv);
+            }
+        """
+
+        private const val OVERLAY_VERTEX_SHADER = """
+            attribute vec2 aPos;
+            attribute vec2 aUv;
+            varying vec2 vUv;
+            void main() {
+                vUv = aUv;
+                gl_Position = vec4(aPos, 0.0, 1.0);
+            }
+        """
+
+        private const val OVERLAY_FRAGMENT_SHADER = """
+            precision mediump float;
+            uniform sampler2D uOverlayTex;
+            uniform float uAlpha;
+            varying vec2 vUv;
+            void main() {
+                vec4 c = texture2D(uOverlayTex, vUv);
+                gl_FragColor = vec4(c.rgb, c.a * uAlpha);
             }
         """
 

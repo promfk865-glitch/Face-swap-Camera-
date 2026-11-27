@@ -1,7 +1,6 @@
 package com.example.ui
 
 import android.content.Intent
-import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -43,11 +42,15 @@ import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Face
 import androidx.compose.material.icons.filled.FlipCameraAndroid
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.TheaterComedy
 import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.Button
@@ -87,6 +90,8 @@ import com.example.R
 import com.example.model.CharacterFace
 import com.example.model.FaceSource
 import com.example.model.FaceSwapUiState
+import com.example.model.MaskOverlayId
+import com.example.model.VoicePresetId
 import com.example.ui.theme.CoralCrimson
 import com.example.ui.theme.CoralCrimsonDim
 import com.example.ui.theme.MintCyan
@@ -98,6 +103,7 @@ import com.example.ui.theme.SurfaceStroke
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.viewmodel.FaceSwapViewModel
+import java.io.File
 
 @Composable
 fun CameraScreen(
@@ -164,6 +170,8 @@ fun CameraScreen(
             )
         }
     }
+
+    val selectedFace = uiState.faces.firstOrNull { it.id == uiState.selectedFaceId }
 
     Box(
         modifier = Modifier
@@ -278,7 +286,7 @@ fun CameraScreen(
             }
         }
 
-        // Error & Saved Video Banners
+        // Error, Applying Voice & Saved Video Banners
         Column(
             modifier = Modifier
                 .align(Alignment.TopCenter)
@@ -287,6 +295,28 @@ fun CameraScreen(
                 .widthIn(max = 560.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            AnimatedVisibility(visible = uiState.isApplyingVoice, enter = fadeIn(), exit = fadeOut()) {
+                Surface(
+                    color = SurfaceGlass,
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, MintCyan),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        CircularProgressIndicator(color = MintCyan, strokeWidth = 2.5.dp, modifier = Modifier.size(20.dp))
+                        Text(
+                            text = "Applying voice effect... • ভয়েস ইফেক্ট যুক্ত হচ্ছে...",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = TextPrimary,
+                        )
+                    }
+                }
+            }
+
             AnimatedVisibility(
                 visible = uiState.errorMessage != null,
                 enter = fadeIn(),
@@ -366,7 +396,7 @@ fun CameraScreen(
             }
         }
 
-        // Bottom Character Carousel + Record Deck
+        // Bottom Mask Strip + Custom Face Controls + Character Carousel + Record Deck
         if (hasCameraPermission) {
             Column(
                 modifier = Modifier
@@ -378,10 +408,128 @@ fun CameraScreen(
                         ),
                     )
                     .navigationBarsPadding()
-                    .padding(bottom = 20.dp, top = 16.dp),
+                    .padding(bottom = 18.dp, top = 12.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
+                // Quick Action Pill Row (2D Masks toggle + Re-pin/Delete custom face)
+                LazyRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    contentPadding = PaddingValues(horizontal = 16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    item(key = "mask_toggle") {
+                        val hasActiveMask = uiState.settings.maskOverlayId != MaskOverlayId.NONE
+                        Surface(
+                            onClick = { viewModel.toggleMaskStrip() },
+                            color = if (uiState.showMaskStrip || hasActiveMask) MintCyanDim else SurfaceGlass,
+                            shape = RoundedCornerShape(999.dp),
+                            border = BorderStroke(1.dp, if (uiState.showMaskStrip || hasActiveMask) MintCyan else SurfaceStroke),
+                            modifier = Modifier.testTag("toggle_mask_strip_button"),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Icon(Icons.Filled.TheaterComedy, contentDescription = null, tint = MintCyan, modifier = Modifier.size(15.dp))
+                                Text(
+                                    text = if (hasActiveMask) {
+                                        "2D Mask: ${uiState.settings.maskOverlayId.badge} ${uiState.settings.maskOverlayId.nameEn}"
+                                    } else {
+                                        "2D Masks • ২ডি মাস্ক"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (hasActiveMask) MintCyan else TextPrimary,
+                                )
+                            }
+                        }
+                    }
+
+                    if (selectedFace != null && selectedFace.isCustom) {
+                        item(key = "pin_custom_face") {
+                            Surface(
+                                onClick = { viewModel.openPinCalibratorForFace(selectedFace.id) },
+                                color = SurfaceGlass,
+                                shape = RoundedCornerShape(999.dp),
+                                border = BorderStroke(1.dp, MintCyan.copy(alpha = 0.55f)),
+                                modifier = Modifier.testTag("edit_custom_pins_button"),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Icon(Icons.Filled.Edit, contentDescription = null, tint = MintCyan, modifier = Modifier.size(14.dp))
+                                    Text(
+                                        text = "Pin Joints • পিন ঠিক করুন",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MintCyan,
+                                    )
+                                }
+                            }
+                        }
+
+                        item(key = "delete_custom_face") {
+                            Surface(
+                                onClick = { viewModel.deleteCustomFace(selectedFace.id) },
+                                color = CoralCrimsonDim,
+                                shape = RoundedCornerShape(999.dp),
+                                border = BorderStroke(1.dp, CoralCrimson.copy(alpha = 0.7f)),
+                                modifier = Modifier.testTag("delete_custom_face_button"),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Icon(Icons.Filled.Delete, contentDescription = null, tint = CoralCrimson, modifier = Modifier.size(14.dp))
+                                    Text(
+                                        text = "Delete • মুছুন",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = CoralCrimson,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Expandable Static 2D Mask Overlay Strip
+                AnimatedVisibility(visible = uiState.showMaskStrip) {
+                    LazyRow(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("mask_overlay_strip"),
+                        contentPadding = PaddingValues(horizontal = 16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        items(MaskOverlayId.entries, key = { it.id }) { mask ->
+                            val selected = uiState.settings.maskOverlayId == mask
+                            Surface(
+                                onClick = { viewModel.selectMaskOverlay(mask) },
+                                color = if (selected) MintCyanDim else SurfaceGlass,
+                                shape = RoundedCornerShape(14.dp),
+                                border = BorderStroke(if (selected) 2.dp else 1.dp, if (selected) MintCyan else SurfaceStroke),
+                                modifier = Modifier.testTag("mask_chip_${mask.id}"),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text(mask.badge, fontSize = 15.sp)
+                                    Column {
+                                        Text(mask.nameEn, fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = if (selected) MintCyan else TextPrimary)
+                                        Text(mask.nameBn, fontSize = 9.sp, color = TextMuted)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 LazyRow(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -439,7 +587,7 @@ fun CameraScreen(
 
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(22.dp),
+                    horizontalArrangement = Arrangement.spacedBy(20.dp),
                 ) {
                     Surface(
                         onClick = {
@@ -483,7 +631,35 @@ fun CameraScreen(
                         },
                     )
 
-                    Spacer(modifier = Modifier.width(68.dp))
+                    val hasVoiceFx = uiState.settings.voicePreset != VoicePresetId.ORIGINAL ||
+                        (uiState.settings.dubCustomAudio && uiState.customAudioName != null)
+                    Surface(
+                        onClick = { viewModel.setShowVoiceSheet(true) },
+                        color = if (hasVoiceFx) MintCyanDim else SurfaceGlass,
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, if (hasVoiceFx) MintCyan else SurfaceStroke),
+                        modifier = Modifier.testTag("voice_changer_button"),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.GraphicEq,
+                                contentDescription = "Voice Changer • ভয়েস চেঞ্জার",
+                                tint = if (hasVoiceFx) MintCyan else TextPrimary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = if (hasVoiceFx) uiState.settings.voicePreset.nameEn else "Voice • কণ্ঠ",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontSize = 9.sp,
+                                color = if (hasVoiceFx) MintCyan else TextPrimary,
+                                maxLines = 1,
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -492,10 +668,14 @@ fun CameraScreen(
             VideoSwapScreen(
                 studioState = uiState.videoStudio,
                 faces = uiState.faces,
+                voicePreset = uiState.settings.voicePreset,
                 onBack = { viewModel.closeVideoStudio() },
                 onSelectPerson = { viewModel.selectVideoPerson(it) },
                 onAssignFaceToSelected = { viewModel.assignFaceToSelectedVideoPerson(it) },
+                onSelectMask = { viewModel.selectMaskOverlay(it) },
+                onOpenVoiceSheet = { viewModel.setShowVoiceSheet(true) },
                 onUploadCharacterFace = { viewModel.uploadCustomFace(it) },
+                onEditFacePins = { viewModel.openPinCalibratorForFace(it) },
                 onTogglePlay = { viewModel.toggleVideoPlayPreview() },
                 onSeek = { viewModel.seekVideoPreview(it) },
                 onExportVideo = { viewModel.exportSwappedVideo() },
@@ -514,8 +694,30 @@ fun CameraScreen(
             )
         }
 
+        if (uiState.showVoiceSheet) {
+            VoiceEffectsSheet(
+                selectedPreset = uiState.settings.voicePreset,
+                customAudioName = uiState.customAudioName,
+                dubCustomAudio = uiState.settings.dubCustomAudio,
+                onSelectPreset = { viewModel.selectVoicePreset(it) },
+                onDubModeChanged = { viewModel.setDubCustomAudio(it) },
+                onUploadCustomAudio = { viewModel.uploadCustomAudio(it) },
+                onClearCustomAudio = { viewModel.clearCustomAudio() },
+                onPreviewVoice = { viewModel.playVoicePreview() },
+                onDismiss = { viewModel.setShowVoiceSheet(false) },
+            )
+        }
+
         if (uiState.showGuide) {
             GuideScreen(onClose = { viewModel.setShowGuide(false) })
+        }
+
+        uiState.pendingPinTarget?.let { pending ->
+            ManualJointCalibratorDialog(
+                state = pending,
+                onConfirm = { pins -> viewModel.confirmManualPinCalibration(pins) },
+                onCancel = { viewModel.cancelManualPinCalibration() },
+            )
         }
     }
 }
@@ -765,6 +967,16 @@ private fun CharacterFaceCard(
                 is FaceSource.UploadedUri -> {
                     AsyncImage(
                         model = src.uri,
+                        contentDescription = "${face.nameEn} • ${face.nameBn}",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .size(50.dp)
+                            .clip(RoundedCornerShape(12.dp)),
+                    )
+                }
+                is FaceSource.SavedFile -> {
+                    AsyncImage(
+                        model = File(src.filePath),
                         contentDescription = "${face.nameEn} • ${face.nameBn}",
                         contentScale = ContentScale.Crop,
                         modifier = Modifier

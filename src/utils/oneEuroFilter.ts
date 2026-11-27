@@ -81,6 +81,7 @@ export class OneEuroFilter {
 
 export class LandmarkOneEuroSmoother {
   private filters: Array<[OneEuroFilter, OneEuroFilter, OneEuroFilter]> = [];
+  private reusableOut: Array<{ x: number; y: number; z: number }> = [];
 
   smooth(
     landmarks: Array<{ x: number; y: number; z: number }>,
@@ -88,9 +89,9 @@ export class LandmarkOneEuroSmoother {
     smoothingStrength: number,
   ): Array<{ x: number; y: number; z: number }> {
     const t = timestampMs / 1000.0;
-    // Responsive velocity adaptation eliminates trailing/ghost lag on head & mouth turns
-    const minCutoff = 4.2 - smoothingStrength * 2.8; // 4.2 down to 1.4 Hz
-    const beta = 0.65 - smoothingStrength * 0.35;    // 0.65 down to 0.30
+    // High-velocity beta keeps face locked tight during running / fast head turns while jitter-free at rest
+    const minCutoff = 3.8 - smoothingStrength * 2.4; // 3.8 down to 1.4 Hz
+    const beta = 1.65 - smoothingStrength * 0.85;    // 1.65 down to 0.80
 
     if (this.filters.length !== landmarks.length) {
       this.filters = landmarks.map(() => [
@@ -98,19 +99,21 @@ export class LandmarkOneEuroSmoother {
         new OneEuroFilter(30, minCutoff, beta, 1.0),
         new OneEuroFilter(30, minCutoff, beta, 1.0),
       ]);
+      this.reusableOut = landmarks.map(() => ({ x: 0, y: 0, z: 0 }));
     }
 
-    return landmarks.map((lm, idx) => {
+    for (let idx = 0; idx < landmarks.length; idx++) {
+      const lm = landmarks[idx];
       const [fx, fy, fz] = this.filters[idx];
       fx.setParams(minCutoff, beta);
       fy.setParams(minCutoff, beta);
       fz.setParams(minCutoff, beta);
-      return {
-        x: fx.filter(lm.x, t),
-        y: fy.filter(lm.y, t),
-        z: fz.filter(lm.z, t),
-      };
-    });
+      const out = this.reusableOut[idx];
+      out.x = fx.filter(lm.x, t);
+      out.y = fy.filter(lm.y, t);
+      out.z = fz.filter(lm.z, t);
+    }
+    return this.reusableOut;
   }
 
   reset() {
