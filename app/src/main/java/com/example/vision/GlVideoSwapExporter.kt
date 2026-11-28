@@ -477,7 +477,23 @@ internal object GlVideoSwapExporter {
                                 for (item in renderItems) {
                                     val cachedFace = item.charFace?.id?.let { faceCacheMap[it] }
                                     if (cachedFace != null && item.opacity > 0.01f) {
-                                        if (item.jawOpen > 0.06f) {
+                                        val eyeSpan = if (item.count > 263) {
+                                            hypot(
+                                                item.finalXY[263 * 2] - item.finalXY[33 * 2],
+                                                item.finalXY[263 * 2 + 1] - item.finalXY[33 * 2 + 1],
+                                            )
+                                        } else {
+                                            0.1f
+                                        }
+                                        val lipGap = if (item.count > 14) {
+                                            hypot(
+                                                item.finalXY[14 * 2] - item.finalXY[13 * 2],
+                                                item.finalXY[14 * 2 + 1] - item.finalXY[13 * 2 + 1],
+                                            )
+                                        } else {
+                                            0f
+                                        }
+                                        if (item.jawOpen > 0.10f && lipGap > eyeSpan * 0.035f) {
                                             val ring = FaceMeshTriangulation.innerLipRing
                                             val fanCount = ring.size + 2
                                             if (reusableMouthPos.size < fanCount * 2) reusableMouthPos = FloatArray(fanCount * 2)
@@ -551,10 +567,14 @@ internal object GlVideoSwapExporter {
                                         alphaBuf = updateFloatBuf(alphaBuf, reusableAlphas, item.count)
 
                                         val gain = smoothedGainByPerson.getOrPut(item.personId) { floatArrayOf(1f, 1f, 1f) }
+                                        val liveLum = 0.299f * item.liveSkinRgb[0] + 0.587f * item.liveSkinRgb[1] + 0.114f * item.liveSkinRgb[2]
+                                        val srcLum = 0.299f * cachedFace.avgRgb[0] + 0.587f * cachedFace.avgRgb[1] + 0.114f * cachedFace.avgRgb[2]
+                                        val lumRatio = (liveLum / srcLum.coerceAtLeast(0.10f)).coerceIn(0.72f, 1.32f)
                                         for (c in 0..2) {
-                                            val ratio = (item.liveSkinRgb[c] / cachedFace.avgRgb[c].coerceAtLeast(0.08f)).coerceIn(0.55f, 1.55f)
-                                            val blended = 1f + (ratio - 1f) * 0.72f
-                                            gain[c] = gain[c] * 0.7f + blended * 0.3f
+                                            val rawRatio = item.liveSkinRgb[c] / cachedFace.avgRgb[c].coerceAtLeast(0.10f)
+                                            val ratio = rawRatio.coerceIn(lumRatio * 0.86f, lumRatio * 1.14f)
+                                            val blended = 1f + (ratio - 1f) * 0.65f
+                                            gain[c] = gain[c] * 0.68f + blended * 0.32f
                                         }
 
                                         GLES20.glUseProgram(meshProg)

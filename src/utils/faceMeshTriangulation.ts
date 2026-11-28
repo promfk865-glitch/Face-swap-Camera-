@@ -25,7 +25,7 @@ export const FOREHEAD_RIM_RING = new Set([
 ]);
 
 // Representative cheek & nose-bridge landmarks for fast skin luminance/color matching
-export const SKIN_SAMPLE_INDICES = [50, 280, 101, 330, 195, 4];
+export const SKIN_SAMPLE_INDICES = [50, 280, 101, 330, 195, 4, 118, 347];
 
 const INNER_LIP_SET = new Set(INNER_LIP_RING);
 
@@ -70,16 +70,42 @@ export function buildFaceMeshTopology(
     }
   }
 
+  // Build 1-hop outer rings around eye sockets and forehead hairline for seamless feathering
+  const eyeOuterRing = new Set<number>();
+  for (const eyeIdx of [...LEFT_EYE_APERTURE, ...RIGHT_EYE_APERTURE]) {
+    const neighbors = adj.get(eyeIdx);
+    if (!neighbors) continue;
+    for (const nb of neighbors) {
+      if (!LEFT_EYE_APERTURE.has(nb) && !RIGHT_EYE_APERTURE.has(nb)) {
+        eyeOuterRing.add(nb);
+      }
+    }
+  }
+  const foreheadSoftRing = new Set<number>();
+  for (const fhIdx of FOREHEAD_RIM_RING) {
+    const neighbors = adj.get(fhIdx);
+    if (!neighbors) continue;
+    for (const nb of neighbors) {
+      if (!FOREHEAD_RIM_RING.has(nb) && !FACE_OVAL_RING.has(nb)) {
+        foreheadSoftRing.add(nb);
+      }
+    }
+  }
+
   const vertexAlphas = new Float32Array(vertexCount);
   for (let i = 0; i < vertexCount; i++) {
     const d = distFromOval[i];
     let alpha = d === 0 ? 0.0 : d === 1 ? 0.16 : d === 2 ? 0.52 : d === 3 ? 0.85 : 1.0;
     if (FOREHEAD_RIM_RING.has(i)) {
-      alpha *= 0.42;
+      alpha *= 0.22;
+    } else if (foreheadSoftRing.has(i)) {
+      alpha *= 0.68;
     }
-    // Keep live eye sclera/iris cleanly visible inside the eye socket so eyes never look solid black
+    // Keep live eye sclera/iris cleanly visible with a smooth 2-ring transition so eyelids never form hard cutout rings
     if (LEFT_EYE_APERTURE.has(i) || RIGHT_EYE_APERTURE.has(i)) {
-      alpha = Math.min(alpha, 0.12);
+      alpha = Math.min(alpha, 0.20);
+    } else if (eyeOuterRing.has(i)) {
+      alpha = Math.min(alpha, 0.60);
     }
     vertexAlphas[i] = alpha;
   }

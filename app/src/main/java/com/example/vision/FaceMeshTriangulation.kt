@@ -31,7 +31,7 @@ object FaceMeshTriangulation {
         151, 337, 299, 333, 298, 301, 108, 69, 104, 68, 71,
     )
 
-    val skinSampleIndices: IntArray = intArrayOf(50, 280, 101, 330, 195, 4)
+    val skinSampleIndices: IntArray = intArrayOf(50, 280, 101, 330, 195, 4, 118, 347)
 
     private val innerLipSet: Set<Int> = innerLipRing.toSet()
 
@@ -70,6 +70,25 @@ object FaceMeshTriangulation {
             }
         }
 
+        val eyeOuterRing = HashSet<Int>()
+        for (eyeIdx in leftEyeAperture + rightEyeAperture) {
+            val neighbors = adj[eyeIdx] ?: continue
+            for (nb in neighbors) {
+                if (!leftEyeAperture.contains(nb) && !rightEyeAperture.contains(nb)) {
+                    eyeOuterRing.add(nb)
+                }
+            }
+        }
+        val foreheadSoftRing = HashSet<Int>()
+        for (fhIdx in foreheadRimSet) {
+            val neighbors = adj[fhIdx] ?: continue
+            for (nb in neighbors) {
+                if (!foreheadRimSet.contains(nb) && !faceOvalSet.contains(nb)) {
+                    foreheadSoftRing.add(nb)
+                }
+            }
+        }
+
         val alphas = FloatArray(LANDMARK_COUNT)
         for (i in 0 until LANDMARK_COUNT) {
             var alpha = when (distFromOval[i]) {
@@ -80,10 +99,14 @@ object FaceMeshTriangulation {
                 else -> 1.0f
             }
             if (foreheadRimSet.contains(i)) {
-                alpha *= 0.42f
+                alpha *= 0.22f
+            } else if (foreheadSoftRing.contains(i)) {
+                alpha *= 0.68f
             }
             if (leftEyeAperture.contains(i) || rightEyeAperture.contains(i)) {
-                alpha = min(alpha, 0.12f)
+                alpha = min(alpha, 0.20f)
+            } else if (eyeOuterRing.contains(i)) {
+                alpha = min(alpha, 0.60f)
             }
             alphas[i] = alpha
         }

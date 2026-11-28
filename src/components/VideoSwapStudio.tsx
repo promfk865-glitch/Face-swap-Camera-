@@ -102,6 +102,14 @@ export const VideoSwapStudio: React.FC<VideoSwapStudioProps> = ({
   const liveSnapshotsRef = useRef<Map<string, VideoTrajectoryKeyframe>>(new Map());
   const headTrackerRef = useRef<ProfileHeadTracker>(new ProfileHeadTracker());
   const peopleRef = useRef<DetectedVideoPerson[]>([]);
+  const loadedFacesMapRef = useRef(loadedFacesMap);
+  loadedFacesMapRef.current = loadedFacesMap;
+
+  const scrubberRef = useRef<HTMLInputElement | null>(null);
+  const timeLabelRef = useRef<HTMLSpanElement | null>(null);
+  const prevVideoTimeMsRef = useRef<number>(-1000);
+  const forceSeekResetRef = useRef<boolean>(true);
+  const lastMonotonicRef = useRef<number>(0);
 
   const [people, setPeople] = useState<DetectedVideoPerson[]>([]);
   const [selectedPersonId, setSelectedPersonId] = useState<string | null>(null);
@@ -243,6 +251,10 @@ export const VideoSwapStudio: React.FC<VideoSwapStudioProps> = ({
     const targets: FaceSwapDrawTarget[] = [];
     const maskLandmarksList: Array<Array<{ x: number; y: number; z?: number }>> = [];
     const videoTimeMs = Math.round((video.currentTime || 0) * 1000);
+    const isSeekOrDiscontinuity =
+      forceSeekResetRef.current || Math.abs(videoTimeMs - prevVideoTimeMsRef.current) > 350;
+    forceSeekResetRef.current = false;
+    prevVideoTimeMsRef.current = videoTimeMs;
 
     if ((vLm || iLm) && peopleRef.current.length > 0) {
       const resolved = resolveVideoFacesWithTrajectory(
@@ -258,12 +270,13 @@ export const VideoSwapStudio: React.FC<VideoSwapStudioProps> = ({
         videoTimeMs,
         monotonicMs,
         smoothingRef.current,
+        isSeekOrDiscontinuity,
       );
 
       for (const m of resolved) {
         maskLandmarksList.push(m.smoothedLandmarks);
         if (!m.assignedFaceId) continue;
-        const asset = loadedFacesMap.get(m.assignedFaceId);
+        const asset = loadedFacesMapRef.current.get(m.assignedFaceId);
         if (!asset) continue;
         targets.push({
           personKey: m.personId,
@@ -294,8 +307,8 @@ export const VideoSwapStudio: React.FC<VideoSwapStudioProps> = ({
     let rafId = 0;
     let vfcId = 0;
     let cancelled = false;
-    let lastMonotonic = performance.now();
     let lastVideoTime = -1;
+    let lastReactSyncMs = 0;
 
     const videoWithCb = videoRef.current as (HTMLVideoElement & {
       requestVideoFrameCallback?: (cb: () => void) => number;
@@ -305,14 +318,26 @@ export const VideoSwapStudio: React.FC<VideoSwapStudioProps> = ({
     const processFrame = () => {
       const video = videoRef.current;
       if (video && video.readyState >= 2) {
-        if (video.currentTime !== lastVideoTime) {
-          lastVideoTime = video.currentTime;
-          setCurrentTimeSec(video.currentTime);
-          const now = Math.max(performance.now(), lastMonotonic + 1);
-          lastMonotonic = now;
+        const ct = video.currentTime;
+        if (ct !== lastVideoTime) {
+          lastVideoTime = ct;
+          if (scrubberRef.current) {
+            scrubberRef.current.value = String(ct);
+          }
+          if (timeLabelRef.current) {
+            timeLabelRef.current.textContent = `${ct.toFixed(1)}s`;
+          }
+          const perfNow = performance.now();
+          if (perfNow - lastReactSyncMs > 500 || video.paused) {
+            lastReactSyncMs = perfNow;
+            setCurrentTimeSec(ct);
+          }
+          const now = Math.max(perfNow, lastMonotonicRef.current + 1);
+          lastMonotonicRef.current = now;
           renderCurrentVideoFrame(now);
         }
         if (!video.paused && video.ended) {
+          setCurrentTimeSec(video.currentTime);
           setIsPlaying(false);
         }
       }
@@ -325,30 +350,43 @@ export const VideoSwapStudio: React.FC<VideoSwapStudioProps> = ({
         vfcId = videoWithCb.requestVideoFrameCallback!(onVideoFrame);
       };
       vfcId = videoWithCb.requestVideoFrameCallback(onVideoFrame);
+    } else {
+      const loop = () => {
+        if (cancelled) return;
+        processFrame();
+        rafId = requestAnimationFrame(loop);
+      };
+      rafId = requestAnimationFrame(loop);
     }
 
-    const loop = () => {
-      if (cancelled) return;
-      processFrame();
-      rafId = requestAnimationFrame(loop);
-    };
-
     const initialTimer = window.setTimeout(() => {
-      const now = Math.max(performance.now(), lastMonotonic + 1);
-      lastMonotonic = now;
+      if (cancelled) return;
+      forceSeekResetRef.current = true;
+      const now = Math.max(performance.now(), lastMonotonicRef.current + 1);
+      lastMonotonicRef.current = now;
       renderCurrentVideoFrame(now);
-    }, 60);
+    }, 50);
 
-    rafId = requestAnimationFrame(loop);
     return () => {
       cancelled = true;
       window.clearTimeout(initialTimer);
-      cancelAnimationFrame(rafId);
+      if (rafId) cancelAnimationFrame(rafId);
       if (vfcId && videoWithCb?.cancelVideoFrameCallback) {
         videoWithCb.cancelVideoFrameCallback(vfcId);
       }
     };
-  }, [isScanning, people, opacity, maskOverlayId]);
+  }, [isScanning]);
+
+  // Immediately re-render current paused frame when face assignments, opacity, or mask change
+  useEffect(() => {
+    if (isScanning) return;
+    const video = videoRef.current;
+    if (!video || !video.paused) return;
+    forceSeekResetRef.current = true;
+    const now = Math.max(performance.now(), lastMonotonicRef.current + 1);
+    lastMonotonicRef.current = now;
+    renderCurrentVideoFrame(now);
+  }, [isScanning, people, opacity, maskOverlayId, loadedFacesMap]);
 
   const handleAssignFace = (faceId: string | null) => {
     if (!selectedPersonId) return;
@@ -361,14 +399,19 @@ export const VideoSwapStudio: React.FC<VideoSwapStudioProps> = ({
     const video = videoRef.current;
     if (!video || isScanning || isExporting) return;
     if (video.paused || video.ended) {
-      if (video.ended) video.currentTime = 0;
-      smoothersRef.current.clear();
-      anchorsRef.current.clear();
-      liveSnapshotsRef.current.clear();
+      if (video.ended) {
+        video.currentTime = 0;
+        smoothersRef.current.clear();
+        anchorsRef.current.clear();
+        liveSnapshotsRef.current.clear();
+        headTrackerRef.current.clear();
+        forceSeekResetRef.current = true;
+      }
       await video.play();
       setIsPlaying(true);
     } else {
       video.pause();
+      setCurrentTimeSec(video.currentTime);
       setIsPlaying(false);
     }
   };
@@ -380,8 +423,19 @@ export const VideoSwapStudio: React.FC<VideoSwapStudioProps> = ({
     anchorsRef.current.clear();
     liveSnapshotsRef.current.clear();
     headTrackerRef.current.clear();
+    forceSeekResetRef.current = true;
     video.currentTime = val;
+    if (scrubberRef.current) scrubberRef.current.value = String(val);
+    if (timeLabelRef.current) timeLabelRef.current.textContent = `${val.toFixed(1)}s`;
     setCurrentTimeSec(val);
+    if (video.paused) {
+      const renderOnce = () => {
+        const now = Math.max(performance.now(), lastMonotonicRef.current + 1);
+        lastMonotonicRef.current = now;
+        renderCurrentVideoFrame(now);
+      };
+      video.addEventListener('seeked', renderOnce, { once: true });
+    }
   };
 
   const handleExportVideo = async () => {
@@ -398,6 +452,7 @@ export const VideoSwapStudio: React.FC<VideoSwapStudioProps> = ({
     anchorsRef.current.clear();
     liveSnapshotsRef.current.clear();
     headTrackerRef.current.clear();
+    forceSeekResetRef.current = true;
 
     await new Promise<void>((r) => {
       const onSeeked = () => {
@@ -679,15 +734,19 @@ export const VideoSwapStudio: React.FC<VideoSwapStudioProps> = ({
             {isPlaying ? <Pause size={17} /> : <Play size={17} />}
           </button>
           <input
+            ref={scrubberRef}
             type="range"
             min={0}
             max={Math.max(0.1, durationSec)}
             step={0.05}
-            value={currentTimeSec}
+            defaultValue={currentTimeSec}
             onChange={(e) => handleSeek(Number(e.target.value))}
             style={{ flex: 1, accentColor: '#00E5C3' }}
           />
-          <span style={{ fontSize: 11, color: '#9CA3B8', minWidth: 38, textAlign: 'right' }}>
+          <span
+            ref={timeLabelRef}
+            style={{ fontSize: 11, color: '#9CA3B8', minWidth: 38, textAlign: 'right' }}
+          >
             {currentTimeSec.toFixed(1)}s
           </span>
           <button

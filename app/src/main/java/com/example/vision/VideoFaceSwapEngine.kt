@@ -48,13 +48,21 @@ class VideoFaceSwapEngine(private val context: Context) {
     private var multiFaceLandmarker: FaceLandmarker? = null
     private val previewHeadTracker = ProfileHeadTracker()
     private val previewLiveSnapshots = HashMap<String, VideoTrajectoryKeyframe>()
+    private val previewSmoothers = HashMap<String, LandmarkOneEuroSmoother>()
+    private val previewAnchors = HashMap<String, FloatArray>()
     private var previewLastUri: Uri? = null
+    private var previewLastTimeMs: Long = -1000L
+    private var previewRetriever: MediaMetadataRetriever? = null
+    private val previewRetrieverLock = Any()
 
     private class ProfileHeadTracker {
         private val gridW = 80
         private val gridH = 80
         private val pixels = IntArray(gridW * gridH)
         private val lum = FloatArray(gridW * gridH)
+        private var pendingSource: Bitmap? = null
+        private var framePrepared = false
+        private val lastCaptureMs = HashMap<String, Long>()
 
         private data class Template(
             val patch: FloatArray,
@@ -65,7 +73,15 @@ class VideoFaceSwapEngine(private val context: Context) {
 
         private val templates = HashMap<String, Template>()
 
-        fun prepareFrame(source: Bitmap) {
+        fun beginFrame(source: Bitmap) {
+            pendingSource = source
+            framePrepared = false
+        }
+
+        private fun ensurePrepared(): Boolean {
+            if (framePrepared) return true
+            val source = pendingSource ?: return false
+            if (source.isRecycled) return false
             val scaled = Bitmap.createScaledBitmap(source, gridW, gridH, true)
             scaled.getPixels(pixels, 0, gridW, 0, 0, gridW, gridH)
             if (scaled !== source) scaled.recycle()
@@ -76,6 +92,8 @@ class VideoFaceSwapEngine(private val context: Context) {
                 val b = c and 0xFF
                 lum[i] = 0.299f * r + 0.587f * g + 0.114f * b
             }
+            framePrepared = true
+            return true
         }
 
         private fun samplePatch(cxNorm: Float, cyNorm: Float, boxNorm: Float, out: FloatArray): Pair<Float, Float> {
@@ -102,7 +120,11 @@ class VideoFaceSwapEngine(private val context: Context) {
             return mean to max(4f, sqrt(varSum / 64f))
         }
 
-        fun captureTemplate(personId: String, cxNorm: Float, cyNorm: Float, faceWidthNorm: Float) {
+        fun captureTemplate(personId: String, cxNorm: Float, cyNorm: Float, faceWidthNorm: Float, nowMs: Long = 0L) {
+            val prevMs = lastCaptureMs[personId] ?: -9999L
+            if (nowMs > 0L && nowMs - prevMs < 140L && templates.containsKey(personId)) return
+            if (!ensurePrepared()) return
+            lastCaptureMs[personId] = nowMs
             val boxNorm = (faceWidthNorm * 1.45f).coerceIn(0.14f, 0.65f)
             val patch = FloatArray(64)
             val (mean, std) = samplePatch(cxNorm, cyNorm, boxNorm, patch)
@@ -111,6 +133,7 @@ class VideoFaceSwapEngine(private val context: Context) {
 
         fun locateHead(personId: String, predCx: Float, predCy: Float): Triple<Float, Float, Float> {
             val tpl = templates[personId] ?: return Triple(predCx, predCy, 0f)
+            if (!ensurePrepared()) return Triple(predCx, predCy, 0f)
             val candidate = FloatArray(64)
             var bestCx = predCx
             var bestCy = predCy
@@ -159,6 +182,9 @@ class VideoFaceSwapEngine(private val context: Context) {
 
         fun clear() {
             templates.clear()
+            lastCaptureMs.clear()
+            pendingSource = null
+            framePrepared = false
         }
     }
 
@@ -189,9 +215,9 @@ class VideoFaceSwapEngine(private val context: Context) {
                     .setBaseOptions(base)
                     .setRunningMode(RunningMode.IMAGE)
                     .setNumFaces(5)
-                    .setMinFaceDetectionConfidence(0.2f)
-                    .setMinFacePresenceConfidence(0.2f)
-                    .setMinTrackingConfidence(0.15f)
+                    .setMinFaceDetectionConfidence(0.30f)
+                    .setMinFacePresenceConfidence(0.30f)
+                    .setMinTrackingConfidence(0.28f)
                     .setOutputFaceBlendshapes(true)
                     .build()
                 val created = FaceLandmarker.createFromOptions(context, opts)
@@ -244,10 +270,10 @@ class VideoFaceSwapEngine(private val context: Context) {
             val durationSec = durationMs / 1000.0
             val sampleCount = min(44, max(12, ceil(durationSec * 3.5).toInt()))
             for (i in 0 until sampleCount) {
-                val frac = if (sampleCount == 1) 0f else (i.toFloat() / (sampleCount - 1)) * 0.96f + 0.02f
+                val frac = if (sampleCount == 1) 0f else (i.toFloat() / (sampleCount - 1)) * 0.98f
                 val frameMs = (durationMs * frac).toLong()
                 val timeUs = frameMs * 1000L
-                val frame = extractScaledFrame(retriever, timeUs, 384)
+                val frame = extractScaledFrame(retriever, timeUs, 416)
                 if (frame != null) {
                     val detectedSamples = ArrayList<DetectedFaceSample>()
                     val result = detector.detect(BitmapImageBuilder(frame).build())
@@ -268,6 +294,7 @@ class VideoFaceSwapEngine(private val context: Context) {
                             if (py < minY) minY = py
                             if (py > maxY) maxY = py
                         }
+                        if (!FaceLandmarkerHelper.isPlausibleFaceLandmarks(rawXY, lms.size)) continue
                         val jaw = bList.getOrNull(fIdx)?.firstOrNull { it.categoryName() == "jawOpen" }?.score() ?: 0f
                         detectedSamples.add(
                             DetectedFaceSample(
@@ -298,6 +325,7 @@ class VideoFaceSwapEngine(private val context: Context) {
                                 if (px < minX) minX = px; if (px > maxX) maxX = px
                                 if (py < minY) minY = py; if (py > maxY) maxY = py
                             }
+                            if (!FaceLandmarkerHelper.isPlausibleFaceLandmarks(rawXY, lms.size)) continue
                             val jaw = lbList.getOrNull(fIdx)?.firstOrNull { it.categoryName() == "jawOpen" }?.score() ?: 0f
                             detectedSamples.add(
                                 DetectedFaceSample(
@@ -346,6 +374,10 @@ class VideoFaceSwapEngine(private val context: Context) {
                             val lastKf = c.trajectory.lastOrNull()
                             val refX = lastKf?.cx ?: c.anchorX
                             val refY = lastKf?.cy ?: c.anchorY
+                            val refW = lastKf?.faceWidth ?: c.faceWidth
+                            val sizeRatio = max(refW, fw) / max(0.03f, min(refW, fw))
+                            if (sizeRatio > 2.2f) continue
+
                             val dist = hypot(sample.cx - refX, sample.cy - refY)
                             val threshold = max(0.18f, max(c.faceWidth, fw) * 1.25f)
                             if (dist < threshold && dist < bestDist) {
@@ -357,7 +389,7 @@ class VideoFaceSwapEngine(private val context: Context) {
                         if (matched != null) {
                             matched.anchorX = matched.anchorX * 0.7f + sample.cx * 0.3f
                             matched.anchorY = matched.anchorY * 0.7f + sample.cy * 0.3f
-                            matched.faceWidth = max(matched.faceWidth, fw)
+                            matched.faceWidth = matched.faceWidth * 0.7f + fw * 0.3f
                             matched.trajectory.add(keyframe)
                             if (centeredScore > matched.bestCenteredScore) {
                                 matched.bestCenteredScore = centeredScore
@@ -386,7 +418,14 @@ class VideoFaceSwapEngine(private val context: Context) {
 
             previewHeadTracker.clear()
             previewLiveSnapshots.clear()
-            previewLastUri = uri
+            previewSmoothers.clear()
+            previewAnchors.clear()
+            synchronized(previewRetrieverLock) {
+                runCatching { previewRetriever?.release() }
+                previewRetriever = null
+                previewLastUri = uri
+            }
+            previewLastTimeMs = -1000L
 
             val people = clusters.map { c ->
                 c.trajectory.sortBy { it.timeMs }
@@ -421,39 +460,58 @@ class VideoFaceSwapEngine(private val context: Context) {
         maskId: MaskOverlayId = MaskOverlayId.NONE,
     ): Bitmap? {
         val detector = ensureMultiFaceLandmarker() ?: return null
-        if (previewLastUri != uri) {
-            previewHeadTracker.clear()
-            previewLiveSnapshots.clear()
-            previewLastUri = uri
-        }
-        val retriever = MediaMetadataRetriever()
-        return try {
-            retriever.setDataSource(context, uri)
-            val frame = extractScaledFrame(retriever, timeMs * 1000L, 640) ?: return null
-            val out = frame.copy(Bitmap.Config.ARGB_8888, true)
-            frame.recycle()
-            val anchors = people.associate { it.id to floatArrayOf(it.anchorX, it.anchorY) }.toMutableMap()
-            val items = computeFrameSwaps(
-                detectBitmap = out,
-                detector = detector,
-                people = people,
-                facesById = facesById,
-                dynamicAnchors = anchors,
-                smoothers = null,
-                liveSnapshots = previewLiveSnapshots,
-                headTracker = previewHeadTracker,
-                timestampMs = timeMs,
-                smoothingStrength = 0f,
-                opacity = opacity,
-                maskId = maskId,
-            )
-            drawSwapItemsOnCanvas(out, items, maskId)
-            out
-        } catch (t: Throwable) {
-            Log.e(TAG, "renderPreviewBitmap failed", t)
-            null
-        } finally {
-            runCatching { retriever.release() }
+        return synchronized(previewRetrieverLock) {
+            if (previewLastUri != uri || previewRetriever == null) {
+                runCatching { previewRetriever?.release() }
+                previewRetriever = MediaMetadataRetriever().apply {
+                    setDataSource(context, uri)
+                }
+                previewHeadTracker.clear()
+                previewLiveSnapshots.clear()
+                previewSmoothers.clear()
+                previewAnchors.clear()
+                previewLastUri = uri
+                previewLastTimeMs = -1000L
+            }
+            if (abs(timeMs - previewLastTimeMs) > 350L) {
+                previewSmoothers.values.forEach { it.reset() }
+                previewAnchors.clear()
+                for (p in people) {
+                    previewAnchors[p.id] = floatArrayOf(p.anchorX, p.anchorY)
+                }
+            }
+            previewLastTimeMs = timeMs
+
+            val retriever = previewRetriever ?: return@synchronized null
+            try {
+                val frame = extractScaledFrame(retriever, timeMs * 1000L, 640) ?: return@synchronized null
+                val out = frame.copy(Bitmap.Config.ARGB_8888, true)
+                frame.recycle()
+                for (p in people) {
+                    previewAnchors.putIfAbsent(p.id, floatArrayOf(p.anchorX, p.anchorY))
+                }
+                val items = computeFrameSwaps(
+                    detectBitmap = out,
+                    detector = detector,
+                    people = people,
+                    facesById = facesById,
+                    dynamicAnchors = previewAnchors,
+                    smoothers = previewSmoothers,
+                    liveSnapshots = previewLiveSnapshots,
+                    headTracker = previewHeadTracker,
+                    timestampMs = timeMs,
+                    smoothingStrength = 0.55f,
+                    opacity = opacity,
+                    maskId = maskId,
+                )
+                drawSwapItemsOnCanvas(out, items, maskId)
+                out
+            } catch (t: Throwable) {
+                Log.e(TAG, "renderPreviewBitmap failed", t)
+                runCatching { previewRetriever?.release() }
+                previewRetriever = null
+                null
+            }
         }
     }
 
@@ -776,17 +834,21 @@ class VideoFaceSwapEngine(private val context: Context) {
         maskId: MaskOverlayId,
     ): List<FrameSwapRenderItem> {
         if (people.isEmpty()) return emptyList()
-        headTracker.prepareFrame(detectBitmap)
+        headTracker.beginFrame(detectBitmap)
 
         val predictedAnchors = HashMap<String, FloatArray>(people.size)
+        val predictedWidths = HashMap<String, Float>(people.size)
         for (p in people) {
             val (prev, next) = findBracketingKeyframes(p.trajectory, liveSnapshots[p.id], timestampMs)
             val pred = if (prev != null && next != null && next.timeMs > prev.timeMs) {
                 val a = ((timestampMs - prev.timeMs).toFloat() / (next.timeMs - prev.timeMs)).coerceIn(0f, 1f)
+                predictedWidths[p.id] = prev.faceWidth + (next.faceWidth - prev.faceWidth) * a
                 floatArrayOf(prev.cx + (next.cx - prev.cx) * a, prev.cy + (next.cy - prev.cy) * a)
             } else {
+                val ref = prev ?: next
+                predictedWidths[p.id] = ref?.faceWidth ?: p.faceWidth
                 dynamicAnchors[p.id]
-                    ?: (prev ?: next)?.let { floatArrayOf(it.cx, it.cy) }
+                    ?: ref?.let { floatArrayOf(it.cx, it.cy) }
                     ?: floatArrayOf(p.anchorX, p.anchorY)
             }
             predictedAnchors[p.id] = pred
@@ -810,6 +872,7 @@ class VideoFaceSwapEngine(private val context: Context) {
                 if (x < minX) minX = x; if (x > maxX) maxX = x
                 if (y < minY) minY = y; if (y > maxY) maxY = y
             }
+            if (!FaceLandmarkerHelper.isPlausibleFaceLandmarks(rawXY, lms.size)) continue
             val jawOpen = blendshapesList.getOrNull(faceIdx)
                 ?.firstOrNull { it.categoryName() == "jawOpen" }
                 ?.score() ?: 0f
@@ -826,37 +889,22 @@ class VideoFaceSwapEngine(private val context: Context) {
             )
         }
 
-        if (detectedSamples.isEmpty()) {
-            for (p in people) {
-                val anchor = predictedAnchors[p.id] ?: floatArrayOf(p.anchorX, p.anchorY)
-                val boxSize = min(0.95f, max(p.faceWidth, 0.18f) * 2.4f)
-                val roiSample = detectFaceInRoi(detectBitmap, detector, anchor[0], anchor[1], boxSize)
-                if (roiSample != null) detectedSamples.add(roiSample)
-            }
-        }
-
         val items = ArrayList<FrameSwapRenderItem>(people.size)
         val usedPeople = HashSet<String>()
 
-        for (sample in detectedSamples) {
-            var bestPerson: DetectedVideoPerson? = null
-            var bestDist = Float.MAX_VALUE
-            for (p in people) {
-                if (usedPeople.contains(p.id)) continue
-                val anchor = predictedAnchors[p.id] ?: floatArrayOf(p.anchorX, p.anchorY)
-                val dist = hypot(sample.cx - anchor[0], sample.cy - anchor[1])
-                if (dist < 0.36f && dist < bestDist) {
-                    bestDist = dist
-                    bestPerson = p
-                }
-            }
-            if (bestPerson == null) {
-                bestPerson = people.firstOrNull { !usedPeople.contains(it.id) }
-            }
-            if (bestPerson == null) continue
+        fun commitPersonSample(bestPerson: DetectedVideoPerson, sample: DetectedFaceSample) {
             usedPeople.add(bestPerson.id)
+            val prevAnchor = dynamicAnchors[bestPerson.id]
+            val prevSnap = liveSnapshots[bestPerson.id]
+            if (prevAnchor != null && prevSnap != null &&
+                abs(timestampMs - prevSnap.timeMs) < 180L &&
+                hypot(sample.cx - prevAnchor[0], sample.cy - prevAnchor[1]) > 0.22f
+            ) {
+                smoothers?.get(bestPerson.id)?.reset()
+            }
+
             dynamicAnchors[bestPerson.id] = floatArrayOf(sample.cx, sample.cy)
-            headTracker.captureTemplate(bestPerson.id, sample.cx, sample.cy, sample.faceWidth)
+            headTracker.captureTemplate(bestPerson.id, sample.cx, sample.cy, sample.faceWidth, timestampMs)
             liveSnapshots[bestPerson.id] = VideoTrajectoryKeyframe(
                 timeMs = timestampMs,
                 cx = sample.cx,
@@ -870,7 +918,7 @@ class VideoFaceSwapEngine(private val context: Context) {
             val assignedId = bestPerson.assignedFaceId
             val charFace = assignedId?.let { facesById[it] }
             val charUv = charFace?.uvLandmarks
-            if ((charFace == null || charUv == null) && maskId == MaskOverlayId.NONE) continue
+            if ((charFace == null || charUv == null) && maskId == MaskOverlayId.NONE) return
 
             val count = if (charUv != null) min(sample.count, charUv.size / 2) else sample.count
             val finalXY = if (smoothers != null && smoothingStrength > 0.01f) {
@@ -892,6 +940,46 @@ class VideoFaceSwapEngine(private val context: Context) {
                     liveSkinRgb = liveSkin,
                 ),
             )
+        }
+
+        for (sample in detectedSamples) {
+            var bestPerson: DetectedVideoPerson? = null
+            var bestDist = Float.MAX_VALUE
+            for (p in people) {
+                if (usedPeople.contains(p.id)) continue
+                val anchor = predictedAnchors[p.id] ?: floatArrayOf(p.anchorX, p.anchorY)
+                val predW = predictedWidths[p.id] ?: p.faceWidth
+                val sizeRatio = max(predW, sample.faceWidth) / max(0.03f, min(predW, sample.faceWidth))
+                if (sizeRatio > 2.25f) continue
+
+                val dist = hypot(sample.cx - anchor[0], sample.cy - anchor[1])
+                val maxDist = max(0.24f, max(predW, sample.faceWidth) * 1.55f)
+                if (dist < maxDist && dist < bestDist) {
+                    bestDist = dist
+                    bestPerson = p
+                }
+            }
+            // Never steal a bystander detection for an unrelated tracked person
+            if (bestPerson != null) {
+                commitPersonSample(bestPerson, sample)
+            }
+        }
+
+        // Per-person zoomed + shadow-lifted ROI recovery before trajectory reconstruction
+        for (p in people) {
+            if (usedPeople.contains(p.id)) continue
+            if (p.assignedFaceId == null && maskId == MaskOverlayId.NONE) continue
+            val anchor = predictedAnchors[p.id] ?: floatArrayOf(p.anchorX, p.anchorY)
+            val predW = predictedWidths[p.id] ?: p.faceWidth
+            val boxSize = min(0.95f, max(predW, 0.18f) * 2.35f)
+            val roiSample = detectFaceInRoi(detectBitmap, detector, anchor[0], anchor[1], boxSize)
+            if (roiSample != null) {
+                val sizeRatio = max(predW, roiSample.faceWidth) / max(0.03f, min(predW, roiSample.faceWidth))
+                val dist = hypot(roiSample.cx - anchor[0], roiSample.cy - anchor[1])
+                if (sizeRatio <= 2.35f && dist < max(0.24f, max(predW, roiSample.faceWidth) * 1.55f)) {
+                    commitPersonSample(p, roiSample)
+                }
+            }
         }
 
         // Bidirectional 3D Trajectory + Profile Head Tracker reconstruction when side-turned
@@ -1058,7 +1146,18 @@ class VideoFaceSwapEngine(private val context: Context) {
         val indices = FaceMeshTriangulation.triangleIndices
         val preAlphas = FaceMeshTriangulation.vertexAlphas
 
-        if (jawOpen > 0.06f) {
+        val eyeSpan = if (count > 263) {
+            hypot(finalXY[263 * 2] - finalXY[33 * 2], finalXY[263 * 2 + 1] - finalXY[33 * 2 + 1])
+        } else {
+            0.1f
+        }
+        val lipGap = if (count > 14) {
+            hypot(finalXY[14 * 2] - finalXY[13 * 2], finalXY[14 * 2 + 1] - finalXY[13 * 2 + 1])
+        } else {
+            0f
+        }
+
+        if (jawOpen > 0.10f && lipGap > eyeSpan * 0.035f) {
             val mouthPath = Path()
             val ring = FaceMeshTriangulation.innerLipRing
             for (rIdx in ring.indices) {
@@ -1086,9 +1185,12 @@ class VideoFaceSwapEngine(private val context: Context) {
         val sideFadeStrength = if (absYaw >= 0.35f) ((absYaw - 0.35f) / 0.55f).coerceIn(0f, 1f) else 0f
 
         val srcSkin = FaceLandmarkerHelper.sampleSkinRgb(charBmp, charUv)
-        val rGain = ((liveSkin[0] / srcSkin[0]).coerceIn(0.6f, 1.45f) - 1f) * 0.68f + 1f
-        val gGain = ((liveSkin[1] / srcSkin[1]).coerceIn(0.6f, 1.45f) - 1f) * 0.68f + 1f
-        val bGain = ((liveSkin[2] / srcSkin[2]).coerceIn(0.6f, 1.45f) - 1f) * 0.68f + 1f
+        val liveLum = 0.299f * liveSkin[0] + 0.587f * liveSkin[1] + 0.114f * liveSkin[2]
+        val srcLum = 0.299f * srcSkin[0] + 0.587f * srcSkin[1] + 0.114f * srcSkin[2]
+        val lumRatio = (liveLum / srcLum.coerceAtLeast(0.10f)).coerceIn(0.72f, 1.32f)
+        val rGain = ((liveSkin[0] / srcSkin[0].coerceAtLeast(0.10f)).coerceIn(lumRatio * 0.86f, lumRatio * 1.14f) - 1f) * 0.65f + 1f
+        val gGain = ((liveSkin[1] / srcSkin[1].coerceAtLeast(0.10f)).coerceIn(lumRatio * 0.86f, lumRatio * 1.14f) - 1f) * 0.65f + 1f
+        val bGain = ((liveSkin[2] / srcSkin[2].coerceAtLeast(0.10f)).coerceIn(lumRatio * 0.86f, lumRatio * 1.14f) - 1f) * 0.65f + 1f
 
         val verts = FloatArray(count * 2)
         val texs = FloatArray(count * 2)
@@ -1191,6 +1293,7 @@ class VideoFaceSwapEngine(private val context: Context) {
                 ?.firstOrNull { it.categoryName() == "jawOpen" }
                 ?.score() ?: 0f
             val count = lms.size
+            if (!FaceLandmarkerHelper.isPlausibleFaceLandmarks(rawXY, count)) return null
             DetectedFaceSample(
                 rawXY = rawXY,
                 count = count,
@@ -1302,6 +1405,10 @@ class VideoFaceSwapEngine(private val context: Context) {
     }
 
     fun close() {
+        synchronized(previewRetrieverLock) {
+            runCatching { previewRetriever?.release() }
+            previewRetriever = null
+        }
         runCatching { multiFaceLandmarker?.close() }
         multiFaceLandmarker = null
     }

@@ -129,9 +129,9 @@ class FaceLandmarkerHelper(
                 .setBaseOptions(baseOptions)
                 .setRunningMode(RunningMode.LIVE_STREAM)
                 .setNumFaces(1)
-                .setMinFaceDetectionConfidence(0.2f)
-                .setMinFacePresenceConfidence(0.2f)
-                .setMinTrackingConfidence(0.15f)
+                .setMinFaceDetectionConfidence(0.30f)
+                .setMinFacePresenceConfidence(0.30f)
+                .setMinTrackingConfidence(0.28f)
                 .setOutputFaceBlendshapes(true)
                 .setResultListener { result, _ -> handleLiveStreamResult(result) }
                 .setErrorListener { err ->
@@ -173,8 +173,8 @@ class FaceLandmarkerHelper(
                 .setBaseOptions(baseOptions)
                 .setRunningMode(RunningMode.IMAGE)
                 .setNumFaces(1)
-                .setMinFaceDetectionConfidence(0.2f)
-                .setMinFacePresenceConfidence(0.2f)
+                .setMinFaceDetectionConfidence(0.30f)
+                .setMinFacePresenceConfidence(0.30f)
                 .setOutputFaceBlendshapes(true)
                 .build()
 
@@ -295,22 +295,27 @@ class FaceLandmarkerHelper(
                 raw[i * 2] = landmarks[i].x()
                 raw[i * 2 + 1] = landmarks[i].y()
             }
-            val jawOpen = result.faceBlendshapes()
-                .orElse(emptyList())
-                .firstOrNull()
-                ?.firstOrNull { it.categoryName() == "jawOpen" }
-                ?.score()
-                ?: 0f
-            emitTrackedLandmarks(raw, count, jawOpen, nowMs)
-            return
+            if (isPlausibleFaceLandmarks(raw, count)) {
+                val jawOpen = result.faceBlendshapes()
+                    .orElse(emptyList())
+                    .firstOrNull()
+                    ?.firstOrNull { it.categoryName() == "jawOpen" }
+                    ?.score()
+                    ?: 0f
+                emitTrackedLandmarks(raw, count, jawOpen, nowMs)
+                return
+            }
         }
 
         // ROI Fallback around last known face for steep side turns & backlit frames
         val roiMatch = tryDetectRoiFallback(nowMs)
         if (roiMatch != null) {
             val (raw, jawOpen) = roiMatch
-            emitTrackedLandmarks(raw, raw.size / 2, jawOpen, nowMs)
-            return
+            val count = raw.size / 2
+            if (isPlausibleFaceLandmarks(raw, count)) {
+                emitTrackedLandmarks(raw, count, jawOpen, nowMs)
+                return
+            }
         }
 
         latestRawXY = null
@@ -503,6 +508,33 @@ class FaceLandmarkerHelper(
                 product.contains("vbox86p")
         }
 
+        fun isPlausibleFaceLandmarks(xy: FloatArray, count: Int): Boolean {
+            if (count < 468 || xy.size < count * 2) return false
+            var minX = 1f
+            var minY = 1f
+            var maxX = 0f
+            var maxY = 0f
+            for (i in 0 until count) {
+                val x = xy[i * 2]
+                val y = xy[i * 2 + 1]
+                if (!x.isFinite() || !y.isFinite()) return false
+                if (x < minX) minX = x
+                if (x > maxX) maxX = x
+                if (y < minY) minY = y
+                if (y > maxY) maxY = y
+            }
+            val w = maxX - minX
+            val h = maxY - minY
+            if (w < 0.04f || h < 0.05f || w > 0.96f || h > 0.98f) return false
+            val aspect = w / h
+            if (aspect < 0.42f || aspect > 1.85f) return false
+            val eyeDist = kotlin.math.hypot(xy[263 * 2] - xy[33 * 2], xy[263 * 2 + 1] - xy[33 * 2 + 1])
+            if (eyeDist < w * 0.16f) return false
+            val eyeMidY = (xy[33 * 2 + 1] + xy[263 * 2 + 1]) * 0.5f
+            if (xy[13 * 2 + 1] < eyeMidY - h * 0.08f) return false
+            return true
+        }
+
         fun sampleSkinRgb(bitmap: Bitmap, uvXY: FloatArray): FloatArray {
             if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) {
                 return floatArrayOf(0.5f, 0.45f, 0.42f)
@@ -518,16 +550,21 @@ class FaceLandmarkerHelper(
                 val px = (uvXY[idx * 2] * maxW).toInt().coerceIn(0, maxW)
                 val py = (uvXY[idx * 2 + 1] * maxH).toInt().coerceIn(0, maxH)
                 val pixel = bitmap.getPixel(px, py)
-                r += Color.red(pixel) / 255f
-                g += Color.green(pixel) / 255f
-                b += Color.blue(pixel) / 255f
+                val sr = Color.red(pixel) / 255f
+                val sg = Color.green(pixel) / 255f
+                val sb = Color.blue(pixel) / 255f
+                val lum = 0.299f * sr + 0.587f * sg + 0.114f * sb
+                if (lum < 0.08f) continue
+                r += sr
+                g += sg
+                b += sb
                 count++
             }
             if (count == 0) return floatArrayOf(0.5f, 0.45f, 0.42f)
             return floatArrayOf(
-                (r / count).coerceAtLeast(0.08f),
-                (g / count).coerceAtLeast(0.08f),
-                (b / count).coerceAtLeast(0.08f),
+                (r / count).coerceAtLeast(0.10f),
+                (g / count).coerceAtLeast(0.10f),
+                (b / count).coerceAtLeast(0.10f),
             )
         }
     }

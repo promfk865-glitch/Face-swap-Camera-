@@ -39,9 +39,9 @@ export async function createResilientLandmarker(
           baseOptions: { modelAssetPath, delegate },
           runningMode,
           numFaces,
-          minFaceDetectionConfidence: 0.2,
-          minFacePresenceConfidence: 0.2,
-          minTrackingConfidence: 0.15,
+          minFaceDetectionConfidence: 0.3,
+          minFacePresenceConfidence: 0.3,
+          minTrackingConfidence: 0.28,
           outputFaceBlendshapes: true,
         });
       } catch {
@@ -50,6 +50,38 @@ export async function createResilientLandmarker(
     }
   }
   throw new Error(`Failed to initialize FaceLandmarker (${runningMode})`);
+}
+
+export function isPlausibleFaceLandmarks(
+  landmarks: Array<{ x: number; y: number }>,
+): boolean {
+  if (landmarks.length < 468) return false;
+  let minX = 1, minY = 1, maxX = 0, maxY = 0;
+  for (const lm of landmarks) {
+    if (!Number.isFinite(lm.x) || !Number.isFinite(lm.y)) return false;
+    if (lm.x < minX) minX = lm.x;
+    if (lm.x > maxX) maxX = lm.x;
+    if (lm.y < minY) minY = lm.y;
+    if (lm.y > maxY) maxY = lm.y;
+  }
+  const w = maxX - minX;
+  const h = maxY - minY;
+  if (w < 0.04 || h < 0.05 || w > 0.96 || h > 0.98) return false;
+  const aspect = w / h;
+  if (aspect < 0.42 || aspect > 1.85) return false;
+
+  const leftEye = landmarks[33];
+  const rightEye = landmarks[263];
+  const upperLip = landmarks[13];
+  if (!leftEye || !rightEye || !upperLip) return false;
+
+  const eyeDist = Math.hypot(rightEye.x - leftEye.x, rightEye.y - leftEye.y);
+  if (eyeDist < w * 0.16) return false;
+
+  const eyeMidY = (leftEye.y + rightEye.y) * 0.5;
+  if (upperLip.y < eyeMidY - h * 0.08) return false;
+
+  return true;
 }
 
 export function extractBounds(landmarks: NormalizedLandmark[], seenAtMs: number): FaceBounds {
@@ -91,8 +123,8 @@ export function detectSingleFaceResilient(
   blendshapes: Classifications | undefined;
   bounds: FaceBounds | null;
 } {
-  // 1) Fast lightweight downscaled full-frame pass (~320px long side)
-  const scale = Math.min(1, 320 / Math.max(1, fullCanvas.width, fullCanvas.height));
+  // 1) Fast lightweight downscaled full-frame pass (~360px long side)
+  const scale = Math.min(1, 360 / Math.max(1, fullCanvas.width, fullCanvas.height));
   const dw = Math.max(128, Math.round(fullCanvas.width * scale));
   const dh = Math.max(128, Math.round(fullCanvas.height * scale));
   if (detectCanvas.width !== dw || detectCanvas.height !== dh) {
@@ -104,7 +136,7 @@ export function detectSingleFaceResilient(
     dCtx.drawImage(fullCanvas, 0, 0, dw, dh);
     if (videoLm) {
       const res = videoLm.detectForVideo(detectCanvas, nowMs);
-      if (res.faceLandmarks.length > 0) {
+      if (res.faceLandmarks.length > 0 && isPlausibleFaceLandmarks(res.faceLandmarks[0])) {
         const lms = res.faceLandmarks[0];
         return {
           landmarks: lms,
@@ -147,11 +179,13 @@ export function detectSingleFaceResilient(
           z: lm.z * boxSize,
           visibility: lm.visibility,
         }));
-        return {
-          landmarks: mapped,
-          blendshapes: roiRes.faceBlendshapes?.[0],
-          bounds: extractBounds(mapped, nowMs),
-        };
+        if (isPlausibleFaceLandmarks(mapped)) {
+          return {
+            landmarks: mapped,
+            blendshapes: roiRes.faceBlendshapes?.[0],
+            bounds: extractBounds(mapped, nowMs),
+          };
+        }
       }
     }
   }

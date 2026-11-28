@@ -439,6 +439,17 @@ class FaceSwapSurfaceProcessor : SurfaceProcessor {
         mirrored: Boolean,
         opacity: Float,
     ) {
+        if (jawOpen <= 0.10f || smoothedXY.size < 264 * 2) return
+        val eyeSpan = hypot(
+            smoothedXY[263 * 2] - smoothedXY[33 * 2],
+            smoothedXY[263 * 2 + 1] - smoothedXY[33 * 2 + 1],
+        )
+        val lipGap = hypot(
+            smoothedXY[14 * 2] - smoothedXY[13 * 2],
+            smoothedXY[14 * 2 + 1] - smoothedXY[13 * 2 + 1],
+        )
+        if (lipGap <= eyeSpan * 0.035f) return
+
         val ring = FaceMeshTriangulation.innerLipRing
         var cx = 0f
         var cy = 0f
@@ -509,10 +520,14 @@ class FaceSwapSurfaceProcessor : SurfaceProcessor {
         if (uvBuf.capacity() < landmarkCount * 2) return
 
         if (liveSkinRgb != null && liveSkinRgb.size >= 3) {
+            val liveLum = 0.299f * liveSkinRgb[0] + 0.587f * liveSkinRgb[1] + 0.114f * liveSkinRgb[2]
+            val srcLum = 0.299f * faceAvgRgb[0] + 0.587f * faceAvgRgb[1] + 0.114f * faceAvgRgb[2]
+            val lumRatio = (liveLum / srcLum.coerceAtLeast(0.10f)).coerceIn(0.72f, 1.32f)
             for (c in 0..2) {
-                val ratio = (liveSkinRgb[c] / faceAvgRgb[c].coerceAtLeast(0.08f)).coerceIn(0.55f, 1.55f)
-                val blended = 1.0f + (ratio - 1.0f) * 0.72f
-                smoothedGain[c] = smoothedGain[c] * 0.7f + blended * 0.3f
+                val rawRatio = liveSkinRgb[c] / faceAvgRgb[c].coerceAtLeast(0.10f)
+                val ratio = rawRatio.coerceIn(lumRatio * 0.86f, lumRatio * 1.14f)
+                val blended = 1.0f + (ratio - 1.0f) * 0.65f
+                smoothedGain[c] = smoothedGain[c] * 0.68f + blended * 0.32f
             }
         }
 

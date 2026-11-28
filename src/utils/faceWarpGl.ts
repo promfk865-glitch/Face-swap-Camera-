@@ -645,16 +645,22 @@ export class FaceWarpGlRenderer {
         const px = Math.min(63, Math.max(0, Math.round(lm.x * 63)));
         const py = Math.min(63, Math.max(0, Math.round(lm.y * 63)));
         const off = (py * 64 + px) * 4;
-        r += data[off] / 255;
-        g += data[off + 1] / 255;
-        b += data[off + 2] / 255;
+        const sr = data[off] / 255;
+        const sg = data[off + 1] / 255;
+        const sb = data[off + 2] / 255;
+        const lum = 0.299 * sr + 0.587 * sg + 0.114 * sb;
+        // Skip dark hair / shadow outlier pixels that skew warm tint gain
+        if (lum < 0.08) continue;
+        r += sr;
+        g += sg;
+        b += sb;
         count++;
       }
       if (count === 0) return [0.5, 0.45, 0.42];
       return [
-        Math.max(0.08, r / count),
-        Math.max(0.08, g / count),
-        Math.max(0.08, b / count),
+        Math.max(0.10, r / count),
+        Math.max(0.10, g / count),
+        Math.max(0.10, b / count),
       ];
     } catch {
       return [0.5, 0.45, 0.42];
@@ -938,10 +944,15 @@ export class FaceWarpGlRenderer {
     if (now - lastSample > 160 && (source instanceof HTMLVideoElement || source instanceof HTMLCanvasElement)) {
       this.lastGainSampleByPerson.set(personKey, now);
       const liveRgb = this.sampleSkinRgb(source, landmarks);
+      const liveLum = 0.299 * liveRgb[0] + 0.587 * liveRgb[1] + 0.114 * liveRgb[2];
+      const srcLum = 0.299 * faceGl.avgRgb[0] + 0.587 * faceGl.avgRgb[1] + 0.114 * faceGl.avgRgb[2];
+      const lumRatio = Math.min(1.32, Math.max(0.72, liveLum / Math.max(0.10, srcLum)));
       for (let c = 0; c < 3; c++) {
-        const ratio = Math.min(1.55, Math.max(0.55, liveRgb[c] / faceGl.avgRgb[c]));
-        const blended = 1.0 + (ratio - 1.0) * 0.72;
-        smoothedGain[c] = smoothedGain[c] * 0.65 + blended * 0.35;
+        const rawRatio = liveRgb[c] / Math.max(0.10, faceGl.avgRgb[c]);
+        // Anchor channel chroma tightly around luminance ratio to prevent bright orange/peach shifts
+        const ratio = Math.min(lumRatio * 1.14, Math.max(lumRatio * 0.86, rawRatio));
+        const blended = 1.0 + (ratio - 1.0) * 0.65;
+        smoothedGain[c] = smoothedGain[c] * 0.68 + blended * 0.32;
       }
       this.smoothedGainByPerson.set(personKey, smoothedGain);
     }
@@ -952,7 +963,16 @@ export class FaceWarpGlRenderer {
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
 
-    if (jawOpen > 0.06) {
+    const eyeSpan =
+      landmarks[33] && landmarks[263]
+        ? Math.hypot(landmarks[263].x - landmarks[33].x, landmarks[263].y - landmarks[33].y)
+        : 0.1;
+    const lipGap =
+      landmarks[13] && landmarks[14]
+        ? Math.hypot(landmarks[14].x - landmarks[13].x, landmarks[14].y - landmarks[13].y)
+        : 0;
+
+    if (jawOpen > 0.10 && lipGap > eyeSpan * 0.035) {
       let cx = 0;
       let cy = 0;
       for (const idx of INNER_LIP_RING) {

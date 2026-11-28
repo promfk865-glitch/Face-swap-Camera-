@@ -1,4 +1,5 @@
 import type { FaceLandmarker, NormalizedLandmark, Classifications } from '@mediapipe/tasks-vision';
+import { isPlausibleFaceLandmarks } from './faceDetectHelper';
 import { LandmarkOneEuroSmoother } from './oneEuroFilter';
 
 export interface VideoTrajectoryKeyframe {
@@ -99,46 +100,53 @@ if (videoRoiCanvas) {
   videoRoiCanvas.height = 256;
 }
 
+function detectSingleClusterInRoi(
+  sourceCanvas: HTMLCanvasElement,
+  imageLm: FaceLandmarker,
+  anchor: { cx: number; cy: number; faceWidth: number },
+): { landmarks: NormalizedLandmark[]; blendshapes?: Classifications } | null {
+  if (!videoRoiCanvas) return null;
+  const rCtx = videoRoiCanvas.getContext('2d');
+  if (!rCtx) return null;
+
+  const boxSize = Math.min(0.95, Math.max(0.28, anchor.faceWidth * 2.35));
+  const sxNorm = Math.max(0, Math.min(1 - boxSize, anchor.cx - boxSize * 0.5));
+  const syNorm = Math.max(0, Math.min(1 - boxSize, anchor.cy - boxSize * 0.5));
+  const sx = sxNorm * sourceCanvas.width;
+  const sy = syNorm * sourceCanvas.height;
+  const sw = Math.max(32, boxSize * sourceCanvas.width);
+  const sh = Math.max(32, boxSize * sourceCanvas.height);
+
+  rCtx.save();
+  rCtx.clearRect(0, 0, 256, 256);
+  rCtx.filter = 'brightness(1.12) contrast(1.16)';
+  rCtx.drawImage(sourceCanvas, sx, sy, sw, sh, 0, 0, 256, 256);
+  rCtx.restore();
+
+  const roiRes = imageLm.detect(videoRoiCanvas);
+  if (roiRes.faceLandmarks.length === 0) return null;
+  const mapped: NormalizedLandmark[] = roiRes.faceLandmarks[0].map((lm) => ({
+    x: Math.min(1, Math.max(0, sxNorm + lm.x * boxSize)),
+    y: Math.min(1, Math.max(0, syNorm + lm.y * boxSize)),
+    z: lm.z * boxSize,
+    visibility: lm.visibility,
+  }));
+  if (!isPlausibleFaceLandmarks(mapped)) return null;
+  return { landmarks: mapped, blendshapes: roiRes.faceBlendshapes?.[0] };
+}
+
 function detectClustersInRoi(
   sourceCanvas: HTMLCanvasElement,
   imageLm: FaceLandmarker,
   anchors: Array<{ cx: number; cy: number; faceWidth: number }>,
 ): { faceLandmarks: NormalizedLandmark[][]; faceBlendshapes?: Classifications[] } {
-  if (!videoRoiCanvas || anchors.length === 0) return { faceLandmarks: [] };
-  const rCtx = videoRoiCanvas.getContext('2d');
-  if (!rCtx) return { faceLandmarks: [] };
-
   const recoveredFaces: NormalizedLandmark[][] = [];
   const recoveredShapes: Classifications[] = [];
-
   for (const a of anchors) {
-    const boxSize = Math.min(0.95, Math.max(0.30, a.faceWidth * 2.4));
-    const sxNorm = Math.max(0, Math.min(1 - boxSize, a.cx - boxSize * 0.5));
-    const syNorm = Math.max(0, Math.min(1 - boxSize, a.cy - boxSize * 0.5));
-    const sx = sxNorm * sourceCanvas.width;
-    const sy = syNorm * sourceCanvas.height;
-    const sw = Math.max(32, boxSize * sourceCanvas.width);
-    const sh = Math.max(32, boxSize * sourceCanvas.height);
-
-    rCtx.save();
-    rCtx.clearRect(0, 0, 256, 256);
-    rCtx.filter = 'brightness(1.12) contrast(1.16)';
-    rCtx.drawImage(sourceCanvas, sx, sy, sw, sh, 0, 0, 256, 256);
-    rCtx.restore();
-
-    const roiRes = imageLm.detect(videoRoiCanvas);
-    if (roiRes.faceLandmarks.length > 0) {
-      recoveredFaces.push(
-        roiRes.faceLandmarks[0].map((lm) => ({
-          x: Math.min(1, Math.max(0, sxNorm + lm.x * boxSize)),
-          y: Math.min(1, Math.max(0, syNorm + lm.y * boxSize)),
-          z: lm.z * boxSize,
-          visibility: lm.visibility,
-        })),
-      );
-      if (roiRes.faceBlendshapes?.[0]) {
-        recoveredShapes.push(roiRes.faceBlendshapes[0]);
-      }
+    const found = detectSingleClusterInRoi(sourceCanvas, imageLm, a);
+    if (found) {
+      recoveredFaces.push(found.landmarks);
+      if (found.blendshapes) recoveredShapes.push(found.blendshapes);
     }
   }
   return { faceLandmarks: recoveredFaces, faceBlendshapes: recoveredShapes };
@@ -150,7 +158,7 @@ export async function scanVideoForPeople(
   onProgress?: (pct: number) => void,
 ): Promise<DetectedVideoPerson[]> {
   const duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 1;
-  // Dense enough (~4 fps, capped at 56 keyframes) to capture trajectory before & after side head turns
+  // Dense enough (~4 fps, capped at 56 keyframes) starting at t=0.0s to lock foreground faces immediately
   const sampleCount = Math.min(56, Math.max(14, Math.ceil(duration * 4)));
   const scanCanvas = document.createElement('canvas');
   const scale = Math.min(1, 512 / Math.max(1, video.videoWidth, video.videoHeight));
@@ -162,7 +170,7 @@ export async function scanVideoForPeople(
   const clusters: Array<DetectedVideoPerson & { bestArea: number; bestCenteredScore: number }> = [];
 
   for (let i = 0; i < sampleCount; i++) {
-    const frac = sampleCount === 1 ? 0 : (i / (sampleCount - 1)) * 0.96 + 0.02;
+    const frac = sampleCount === 1 ? 0 : (i / (sampleCount - 1)) * 0.98;
     const t = duration * frac;
     const timeMs = Math.round(t * 1000);
     await seekVideoTo(video, t);
@@ -188,6 +196,7 @@ export async function scanVideoForPeople(
 
     for (let fIdx = 0; fIdx < res.faceLandmarks.length; fIdx++) {
       const faceLms = res.faceLandmarks[fIdx];
+      if (!isPlausibleFaceLandmarks(faceLms)) continue;
       const b = getFaceBounds(faceLms);
       const area = b.w * b.h;
       const yaw = estimateYaw(faceLms);
@@ -212,6 +221,10 @@ export async function scanVideoForPeople(
         const lastKf = cluster.trajectory[cluster.trajectory.length - 1];
         const refX = lastKf?.cx ?? cluster.anchorX;
         const refY = lastKf?.cy ?? cluster.anchorY;
+        const refW = lastKf?.faceWidth ?? cluster.faceWidth;
+        const sizeRatio = Math.max(refW, b.w) / Math.max(0.03, Math.min(refW, b.w));
+        if (sizeRatio > 2.2) continue;
+
         const dist = Math.hypot(b.cx - refX, b.cy - refY);
         const threshold = Math.max(0.18, Math.max(cluster.faceWidth, b.w) * 1.25);
         if (dist < threshold && dist < bestDist) {
@@ -223,7 +236,7 @@ export async function scanVideoForPeople(
       if (matchedCluster) {
         matchedCluster.anchorX = matchedCluster.anchorX * 0.7 + b.cx * 0.3;
         matchedCluster.anchorY = matchedCluster.anchorY * 0.7 + b.cy * 0.3;
-        matchedCluster.faceWidth = Math.max(matchedCluster.faceWidth, b.w);
+        matchedCluster.faceWidth = matchedCluster.faceWidth * 0.7 + b.w * 0.3;
         matchedCluster.trajectory.push(keyframe);
         if (centeredScore > matchedCluster.bestCenteredScore) {
           matchedCluster.bestCenteredScore = centeredScore;
@@ -270,6 +283,10 @@ export class ProfileHeadTracker {
   private lumBuf = new Float32Array(80 * 80);
   private templates = new Map<string, { patch: Float32Array; mean: number; std: number; boxNorm: number }>();
 
+  private pendingSourceCanvas: HTMLCanvasElement | null = null;
+  private framePrepared = false;
+  private lastTemplateCaptureMs = new Map<string, number>();
+
   constructor() {
     if (typeof document !== 'undefined') {
       this.lumCanvas = document.createElement('canvas');
@@ -279,14 +296,27 @@ export class ProfileHeadTracker {
     }
   }
 
-  prepareFrame(sourceCanvas: HTMLCanvasElement): boolean {
-    if (!this.lumCtx) return false;
-    this.lumCtx.drawImage(sourceCanvas, 0, 0, this.gridW, this.gridH);
+  beginFrame(sourceCanvas: HTMLCanvasElement) {
+    this.pendingSourceCanvas = sourceCanvas;
+    this.framePrepared = false;
+  }
+
+  private ensureFramePrepared(): boolean {
+    if (this.framePrepared) return true;
+    const src = this.pendingSourceCanvas;
+    if (!src || !this.lumCtx) return false;
+    this.lumCtx.drawImage(src, 0, 0, this.gridW, this.gridH);
     const data = this.lumCtx.getImageData(0, 0, this.gridW, this.gridH).data;
     for (let i = 0, p = 0; i < data.length; i += 4, p++) {
       this.lumBuf[p] = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
     }
+    this.framePrepared = true;
     return true;
+  }
+
+  prepareFrame(sourceCanvas: HTMLCanvasElement): boolean {
+    this.beginFrame(sourceCanvas);
+    return this.ensureFramePrepared();
   }
 
   private samplePatch(cxNorm: number, cyNorm: number, boxNorm: number, out: Float32Array): { mean: number; std: number } {
@@ -313,7 +343,11 @@ export class ProfileHeadTracker {
     return { mean, std: Math.max(4, Math.sqrt(varSum / 64)) };
   }
 
-  captureTemplate(personId: string, cxNorm: number, cyNorm: number, faceWidthNorm: number) {
+  captureTemplate(personId: string, cxNorm: number, cyNorm: number, faceWidthNorm: number, nowMs = 0) {
+    const prevMs = this.lastTemplateCaptureMs.get(personId) ?? -9999;
+    if (nowMs > 0 && nowMs - prevMs < 140 && this.templates.has(personId)) return;
+    if (!this.ensureFramePrepared()) return;
+    this.lastTemplateCaptureMs.set(personId, nowMs);
     const boxNorm = Math.min(0.65, Math.max(0.14, faceWidthNorm * 1.45));
     const patch = new Float32Array(64);
     const stats = this.samplePatch(cxNorm, cyNorm, boxNorm, patch);
@@ -326,7 +360,7 @@ export class ProfileHeadTracker {
     predCy: number,
   ): { cx: number; cy: number; confidence: number } {
     const tpl = this.templates.get(personId);
-    if (!tpl) return { cx: predCx, cy: predCy, confidence: 0 };
+    if (!tpl || !this.ensureFramePrepared()) return { cx: predCx, cy: predCy, confidence: 0 };
 
     const candidate = new Float32Array(64);
     let bestCx = predCx;
@@ -372,6 +406,8 @@ export class ProfileHeadTracker {
 
   clear() {
     this.templates.clear();
+    this.lastTemplateCaptureMs.clear();
+    this.framePrepared = false;
   }
 }
 
@@ -502,12 +538,13 @@ export function resolveVideoFacesWithTrajectory(
   videoTimeMs: number,
   monotonicMs: number,
   smoothingStrength: number,
+  isSeekOrDiscontinuity = false,
 ): ResolvedVideoFaceTarget[] {
   if (people.length === 0) return [];
 
-  headTracker.prepareFrame(sourceCanvas);
+  headTracker.beginFrame(sourceCanvas);
 
-  // Build trajectory-aware anchors for ROI fallback
+  // Build trajectory-aware anchors for spatial matching & ROI fallback
   const predictedAnchors = people.map((p) => {
     const { prev, next } = findBracketingKeyframes(p.trajectory, liveSnapshots.get(p.id), videoTimeMs);
     if (prev && next && next.timeMs > prev.timeMs) {
@@ -515,7 +552,7 @@ export function resolveVideoFacesWithTrajectory(
       return {
         cx: prev.cx + (next.cx - prev.cx) * a,
         cy: prev.cy + (next.cy - prev.cy) * a,
-        faceWidth: p.faceWidth,
+        faceWidth: prev.faceWidth + (next.faceWidth - prev.faceWidth) * a,
       };
     }
     const anchor = dynamicAnchors.get(p.id);
@@ -523,15 +560,13 @@ export function resolveVideoFacesWithTrajectory(
     return {
       cx: anchor?.x ?? ref?.cx ?? p.anchorX,
       cy: anchor?.y ?? ref?.cy ?? p.anchorY,
-      faceWidth: p.faceWidth,
+      faceWidth: ref?.faceWidth ?? p.faceWidth,
     };
   });
 
-  // 1) Fast lightweight 320px full-frame pass -> IMAGE -> shadow-lifted trajectory ROI
-  let res: { faceLandmarks: NormalizedLandmark[][]; faceBlendshapes?: Classifications[] } = {
-    faceLandmarks: [],
-  };
-  const scale = Math.min(1, 320 / Math.max(1, sourceCanvas.width, sourceCanvas.height));
+  // 1) 384px full-frame pass: use stateless imageLm on timeline jumps/seeks so stale VIDEO tracker state never scrambles frames
+  const detectedFaces: Array<{ landmarks: NormalizedLandmark[]; blendshapes?: Classifications }> = [];
+  const scale = Math.min(1, 384 / Math.max(1, sourceCanvas.width, sourceCanvas.height));
   const dw = Math.max(128, Math.round(sourceCanvas.width * scale));
   const dh = Math.max(128, Math.round(sourceCanvas.height * scale));
   if (detectCanvas.width !== dw || detectCanvas.height !== dh) {
@@ -541,58 +576,51 @@ export function resolveVideoFacesWithTrajectory(
   const dCtx = detectCanvas.getContext('2d');
   if (dCtx) {
     dCtx.drawImage(sourceCanvas, 0, 0, dw, dh);
-    if (videoLm) {
-      const vRes = videoLm.detectForVideo(detectCanvas, monotonicMs);
-      if (vRes.faceLandmarks.length > 0) res = vRes;
+    let rawRes: { faceLandmarks: NormalizedLandmark[][]; faceBlendshapes?: Classifications[] } = {
+      faceLandmarks: [],
+    };
+    if (!isSeekOrDiscontinuity && videoLm) {
+      rawRes = videoLm.detectForVideo(detectCanvas, monotonicMs);
     }
-    if (res.faceLandmarks.length === 0 && imageLm) {
-      const iRes = imageLm.detect(detectCanvas);
-      if (iRes.faceLandmarks.length > 0) res = iRes;
+    if (rawRes.faceLandmarks.length === 0 && imageLm) {
+      rawRes = imageLm.detect(detectCanvas);
     }
-  }
-  if (res.faceLandmarks.length === 0 && imageLm) {
-    res = detectClustersInRoi(sourceCanvas, imageLm, predictedAnchors);
+    for (let i = 0; i < rawRes.faceLandmarks.length; i++) {
+      const lms = rawRes.faceLandmarks[i];
+      if (isPlausibleFaceLandmarks(lms)) {
+        detectedFaces.push({ landmarks: lms, blendshapes: rawRes.faceBlendshapes?.[i] });
+      }
+    }
   }
 
-  // 2) Match detected faces to tracked people
+  // 2) Strictly match detected faces to tracked people using spatial + face-size gating
   const usedPeople = new Set<string>();
   const outputs: ResolvedVideoFaceTarget[] = [];
 
-  for (let idx = 0; idx < res.faceLandmarks.length; idx++) {
-    const lms = res.faceLandmarks[idx];
-    const bounds = getFaceBounds(lms);
+  const commitMatchedPerson = (
+    person: DetectedVideoPerson,
+    lms: NormalizedLandmark[],
+    blendshapes: Classifications | undefined,
+    bounds: ReturnType<typeof getFaceBounds>,
+  ) => {
+    usedPeople.add(person.id);
+    const prevAnchor = dynamicAnchors.get(person.id);
+    const prevSnap = liveSnapshots.get(person.id);
+    if (
+      isSeekOrDiscontinuity ||
+      (prevAnchor && prevSnap && Math.abs(videoTimeMs - prevSnap.timeMs) < 180 &&
+        Math.hypot(bounds.cx - prevAnchor.x, bounds.cy - prevAnchor.y) > 0.22)
+    ) {
+      smoothers.get(person.id)?.reset();
+    }
+
+    dynamicAnchors.set(person.id, { x: bounds.cx, y: bounds.cy });
+    headTracker.captureTemplate(person.id, bounds.cx, bounds.cy, bounds.w, monotonicMs);
+
     const jawOpen =
-      res.faceBlendshapes?.[idx]?.categories?.find((c) => c.categoryName === 'jawOpen')?.score ?? 0;
+      blendshapes?.categories?.find((c) => c.categoryName === 'jawOpen')?.score ?? 0;
 
-    let bestPerson: DetectedVideoPerson | null = null;
-    let bestDist = Infinity;
-
-    for (let pIdx = 0; pIdx < people.length; pIdx++) {
-      const p = people[pIdx];
-      if (usedPeople.has(p.id)) continue;
-      const pred = predictedAnchors[pIdx];
-      const dist = Math.hypot(bounds.cx - pred.cx, bounds.cy - pred.cy);
-      if (dist < 0.36 && dist < bestDist) {
-        bestDist = dist;
-        bestPerson = p;
-      }
-    }
-
-    if (!bestPerson) {
-      for (const p of people) {
-        if (!usedPeople.has(p.id)) {
-          bestPerson = p;
-          break;
-        }
-      }
-    }
-    if (!bestPerson) continue;
-
-    usedPeople.add(bestPerson.id);
-    dynamicAnchors.set(bestPerson.id, { x: bounds.cx, y: bounds.cy });
-    headTracker.captureTemplate(bestPerson.id, bounds.cx, bounds.cy, bounds.w);
-
-    const kf: VideoTrajectoryKeyframe = {
+    liveSnapshots.set(person.id, {
       timeMs: videoTimeMs,
       cx: bounds.cx,
       cy: bounds.cy,
@@ -600,29 +628,72 @@ export function resolveVideoFacesWithTrajectory(
       yaw: estimateYaw(lms),
       jawOpen,
       landmarks: lms.map((pt) => ({ x: pt.x, y: pt.y, z: pt.z })),
-    };
-    liveSnapshots.set(bestPerson.id, kf);
+    });
 
-    let smoother = smoothers.get(bestPerson.id);
+    let smoother = smoothers.get(person.id);
     if (!smoother) {
       smoother = new LandmarkOneEuroSmoother();
-      smoothers.set(bestPerson.id, smoother);
+      smoothers.set(person.id, smoother);
     }
     const smoothedLandmarks = smoother.smooth(lms, monotonicMs, smoothingStrength);
 
     outputs.push({
-      personId: bestPerson.id,
-      assignedFaceId: bestPerson.assignedFaceId,
+      personId: person.id,
+      assignedFaceId: person.assignedFaceId,
       smoothedLandmarks,
       jawOpen,
       opacityScale: 1.0,
     });
+  };
+
+  for (const det of detectedFaces) {
+    const bounds = getFaceBounds(det.landmarks);
+    let bestPerson: DetectedVideoPerson | null = null;
+    let bestScore = Infinity;
+
+    for (let pIdx = 0; pIdx < people.length; pIdx++) {
+      const p = people[pIdx];
+      if (usedPeople.has(p.id)) continue;
+      const pred = predictedAnchors[pIdx];
+      const sizeRatio =
+        Math.max(pred.faceWidth, bounds.w) / Math.max(0.03, Math.min(pred.faceWidth, bounds.w));
+      if (sizeRatio > 2.25) continue;
+
+      const dist = Math.hypot(bounds.cx - pred.cx, bounds.cy - pred.cy);
+      const maxDist = Math.max(0.24, Math.max(pred.faceWidth, bounds.w) * 1.55);
+      if (dist < maxDist && dist < bestScore) {
+        bestScore = dist;
+        bestPerson = p;
+      }
+    }
+
+    // Never steal a mismatched bystander face for an unmatched tracked person!
+    if (!bestPerson) continue;
+    commitMatchedPerson(bestPerson, det.landmarks, det.blendshapes, bounds);
   }
 
-  // 3) For ANY person missed on this frame (steep side turn / backlit), reconstruct seamlessly via
-  //    bidirectional 3D trajectory (prev <-> next) + Profile Head Tracker
-  for (const person of people) {
-    if (usedPeople.has(person.id) || !person.assignedFaceId) continue;
+  // 3) Per-person ROI recovery + bidirectional 3D trajectory reconstruction for any missed person
+  for (let pIdx = 0; pIdx < people.length; pIdx++) {
+    const person = people[pIdx];
+    if (usedPeople.has(person.id)) continue;
+
+    // Try zoomed + shadow-lifted ROI detection around this person's trajectory anchor first
+    if (imageLm && person.assignedFaceId) {
+      const pred = predictedAnchors[pIdx];
+      const roiHit = detectSingleClusterInRoi(sourceCanvas, imageLm, pred);
+      if (roiHit) {
+        const rb = getFaceBounds(roiHit.landmarks);
+        const sizeRatio =
+          Math.max(pred.faceWidth, rb.w) / Math.max(0.03, Math.min(pred.faceWidth, rb.w));
+        const dist = Math.hypot(rb.cx - pred.cx, rb.cy - pred.cy);
+        if (sizeRatio <= 2.35 && dist < Math.max(0.24, Math.max(pred.faceWidth, rb.w) * 1.55)) {
+          commitMatchedPerson(person, roiHit.landmarks, roiHit.blendshapes, rb);
+          continue;
+        }
+      }
+    }
+
+    if (!person.assignedFaceId) continue;
 
     const { prev, next } = findBracketingKeyframes(
       person.trajectory,
